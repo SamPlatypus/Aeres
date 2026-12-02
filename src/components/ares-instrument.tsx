@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { clsx } from "clsx";
-import { Copy, Download, RotateCcw } from "lucide-react";
+import { ChevronDown, Copy, Download, RotateCcw } from "lucide-react";
 import { BurnChart, type BurnPoint } from "@/components/burn-chart";
+import { FlightTapes } from "@/components/instruments/flight-tapes";
+import { Navball } from "@/components/instruments/navball";
 import { G0_MPS2, VACUUM_ISP_S } from "@/physics/constants";
 import { ATTITUDE_KD, ATTITUDE_KP, GIMBAL_LIMIT_RAD } from "@/physics/attitude-controller";
 import { COP_AXIAL_OFFSET_M } from "@/physics/aero-moment";
@@ -117,6 +119,289 @@ function Meter({ label, right, fraction }: { label: string; right: string; fract
   );
 }
 
+function flightCallout(frame: TelemetryFrame, proportional: boolean, fixedFraction: number): string {
+  if (frame.sequencePhase) {
+    if (frame.impactFlag === "nominal") return "Touchdown · nominal";
+    if (frame.impactFlag === "RUD") return "Touchdown · RUD";
+    if (frame.sequencePhase === "LandingBurn") {
+      if (proportional) return `Prop · hf ${formatFixed(frame.horizontalFraction ?? 0, 2)}`;
+      if (fixedFraction > 0) return `Aim · ${formatFixed(frame.thrustPitchFromVerticalDeg ?? 0, 1)}° off up`;
+      return `Vertical · ${formatFixed((frame.thrustN / 15_000_000) * 100, 0)}%`;
+    }
+    if (frame.sequencePhase === "Flip") return `Flip · ${formatFixed(frame.thrustPitchFromVerticalDeg ?? 0, 1)}° from up`;
+    if (frame.sequencePhase === "Complete") return "Sequence complete";
+    return "Coast · thrust 0";
+  }
+  if (frame.engineState === 0) return "Cutoff · thrust 0";
+  if (frame.thrustPitchDeg === 0) return "+Y · 100%";
+  return `${formatFixed(frame.thrustPitchDeg, 2)}° from +Y`;
+}
+
+type DeckView = "pilot" | "telemetry" | "split";
+
+const VACUUM_THRUST_N = 15_000_000;
+
+function phaseAnnunciator(frame: TelemetryFrame): { label: string; tone: "plain" | "nominal" | "rud" } {
+  if (frame.impactFlag === "nominal") return { label: "NOMINAL TOUCHDOWN", tone: "nominal" };
+  if (frame.impactFlag === "RUD") return { label: "RUD", tone: "rud" };
+  if (frame.sequencePhase === "Flip") return { label: "POWERED FLIP", tone: "plain" };
+  if (frame.sequencePhase === "LandingBurn") return { label: "LANDING BURN", tone: "plain" };
+  if (frame.engineState === 0 || frame.sequencePhase === "Coast" || frame.sequencePhase === "Complete") {
+    return { label: "COAST", tone: "plain" };
+  }
+  return { label: "ASCENT", tone: "plain" };
+}
+
+function propulsionAnnunciator(frame: TelemetryFrame): string {
+  if (frame.engineState === 0 || !(frame.thrustN > 0)) return "CUTOFF";
+  const percent = (frame.thrustN / VACUUM_THRUST_N) * 100;
+  if (percent >= 99.5) return "FULL THRUST (100%)";
+  if (Math.abs(percent - 60) < 1.5) return "ENGINE ON (60%)";
+  return `ENGINE ON (${Math.round(percent)}%)`;
+}
+
+function guidanceAnnunciator(frame: TelemetryFrame, controller: boolean, proportional: boolean, gimbalDeg: number): string {
+  if (!controller) return gimbalDeg > 0 ? "MANUAL" : "GIMBAL LOCKED";
+  if (proportional && (frame.sequencePhase === "LandingBurn" || frame.impactFlag === "nominal" || frame.impactFlag === "RUD")) {
+    return "PROPORTIONAL GNC";
+  }
+  return "PD HOLD";
+}
+
+function FmaBar({
+  frame,
+  controller,
+  proportional,
+  gimbalDeg,
+}: {
+  frame: TelemetryFrame;
+  controller: boolean;
+  proportional: boolean;
+  gimbalDeg: number;
+}) {
+  const phase = phaseAnnunciator(frame);
+  const chips: { key: string; value: string; tone: "plain" | "nominal" | "rud" }[] = [
+    { key: "Phase", value: phase.label, tone: phase.tone },
+    { key: "Propulsion", value: propulsionAnnunciator(frame), tone: "plain" },
+    { key: "Guidance & control", value: guidanceAnnunciator(frame, controller, proportional, gimbalDeg), tone: "plain" },
+    { key: "Target body", value: frame.body === "Mars" ? "MARS" : "EARTH", tone: "plain" },
+  ];
+  return (
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Flight mode annunciator">
+      {chips.map((chip) => (
+        <div
+          key={chip.key}
+          className={clsx(
+            "min-w-0 rounded-md border px-3 py-2",
+            chip.tone === "nominal" && "border-nominal bg-nominal text-bg",
+            chip.tone === "rud" && "border-primary bg-primary text-bg",
+            chip.tone === "plain" && "border-border bg-surface text-fg",
+          )}
+        >
+          <div className={clsx("text-xs tracking-widest uppercase", chip.tone === "plain" ? "text-muted" : "text-bg")}>{chip.key}</div>
+          <div className="mt-1 font-mono text-sm tracking-wide">{chip.value}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ViewModeButton({ active, onClick, children }: { active: boolean; onClick: () => void; children: string }) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={active}
+      onClick={onClick}
+      className={clsx(
+        "min-h-11 px-2 py-2 text-center text-xs leading-tight sm:text-sm",
+        active ? "bg-primary text-bg" : "bg-surface text-fg",
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+type PresetId = "earth-ascent" | "vacuum-recovery" | "mars-nominal" | "mars-rud" | "weathercock";
+
+interface MissionSnapshot {
+  body: "earth" | "mars";
+  origin: "surface" | "entry";
+  mode: "earth" | "vacuum";
+  program: "vertical" | "pitch";
+  engine: "burn" | "cutoff";
+  coast: "numerical" | "kepler";
+  terminal: "off" | "default" | "early";
+  horizontal: 0 | 0.3 | 0.6;
+  guidance: "fixed" | "proportional";
+  entrySpeed: number;
+  entryPropellant: number;
+  entryGamma: number;
+  substeps: number;
+  bodyRate: 0 | 0.05 | 0.1;
+  bodyAxis: "x" | "y" | "z" | "tumble";
+  gimbalDeg: 0 | 0.01 | 0.02;
+  controller: boolean;
+  pitchErrorDeg: 0 | 5;
+  weathercock: boolean;
+}
+
+interface MissionPreset {
+  id: PresetId;
+  label: string;
+  snapshot: MissionSnapshot;
+}
+
+const BASE_MISSION: MissionSnapshot = {
+  body: "earth",
+  origin: "surface",
+  mode: "earth",
+  program: "vertical",
+  engine: "burn",
+  coast: "numerical",
+  terminal: "off",
+  horizontal: 0,
+  guidance: "fixed",
+  entrySpeed: 6000,
+  entryPropellant: 50_000,
+  entryGamma: -12,
+  substeps: 1,
+  bodyRate: 0,
+  bodyAxis: "tumble",
+  gimbalDeg: 0,
+  controller: true,
+  pitchErrorDeg: 0,
+  weathercock: false,
+};
+
+const MISSION_PRESETS: MissionPreset[] = [
+  {
+    id: "earth-ascent",
+    label: "EARTH ASCENT",
+    snapshot: { ...BASE_MISSION, program: "pitch" },
+  },
+  {
+    id: "vacuum-recovery",
+    label: "VACUUM ATTITUDE RECOVERY",
+    snapshot: { ...BASE_MISSION, mode: "vacuum", pitchErrorDeg: 5 },
+  },
+  {
+    id: "mars-nominal",
+    label: "MARS NOMINAL LANDING",
+    snapshot: {
+      ...BASE_MISSION,
+      body: "mars",
+      origin: "entry",
+      terminal: "default",
+      guidance: "proportional",
+    },
+  },
+  {
+    id: "mars-rud",
+    label: "MARS UNCONTROLLED RUD",
+    snapshot: {
+      ...BASE_MISSION,
+      body: "mars",
+      origin: "entry",
+      terminal: "default",
+      controller: false,
+    },
+  },
+  {
+    id: "weathercock",
+    label: "AERO WEATHERCOCK",
+    snapshot: { ...BASE_MISSION, weathercock: true },
+  },
+];
+
+function sameMission(left: MissionSnapshot, right: MissionSnapshot): boolean {
+  return (
+    left.body === right.body &&
+    left.origin === right.origin &&
+    left.mode === right.mode &&
+    left.program === right.program &&
+    left.engine === right.engine &&
+    left.coast === right.coast &&
+    left.terminal === right.terminal &&
+    left.horizontal === right.horizontal &&
+    left.guidance === right.guidance &&
+    left.entrySpeed === right.entrySpeed &&
+    left.entryPropellant === right.entryPropellant &&
+    left.entryGamma === right.entryGamma &&
+    left.substeps === right.substeps &&
+    left.bodyRate === right.bodyRate &&
+    left.bodyAxis === right.bodyAxis &&
+    left.gimbalDeg === right.gimbalDeg &&
+    left.controller === right.controller &&
+    left.pitchErrorDeg === right.pitchErrorDeg &&
+    left.weathercock === right.weathercock
+  );
+}
+
+interface FlightEvent {
+  id: string;
+  label: string;
+  short: string;
+  index: number;
+  timeS: number;
+  priority: number;
+}
+
+function flightEvents(frames: TelemetryFrame[]): FlightEvent[] {
+  if (frames.length === 0) return [];
+  const events: FlightEvent[] = [];
+  const ignition = frames.findIndex((sample) => sample.thrustN > 0);
+  if (ignition >= 0) {
+    events.push({ id: "ignition", label: "IGNITION", short: "IGN", index: ignition, timeS: frames[ignition].timeS, priority: 1 });
+  }
+  let maxIndex = -1;
+  let maxPressure = 0;
+  for (let i = 0; i < frames.length; i += 1) {
+    const pressure = frames[i].dynamicPressurePa;
+    if (pressure > maxPressure) {
+      maxPressure = pressure;
+      maxIndex = i;
+    }
+  }
+  if (maxIndex >= 0 && maxPressure > 100) {
+    events.push({ id: "maxq", label: "MAX Q", short: "MAX Q", index: maxIndex, timeS: frames[maxIndex].timeS, priority: 2 });
+  }
+  if (ignition >= 0) {
+    const meco = frames.findIndex((sample, at) => at > ignition && sample.engineState === 0);
+    if (meco >= 0) {
+      events.push({ id: "meco", label: "MECO", short: "MECO", index: meco, timeS: frames[meco].timeS, priority: 3 });
+    }
+  }
+  const flip = frames.findIndex((sample) => sample.sequencePhase === "Flip");
+  if (flip >= 0) {
+    events.push({ id: "flip", label: "FLIP GATE", short: "FLIP", index: flip, timeS: frames[flip].timeS, priority: 5 });
+  }
+  const landing = frames.findIndex((sample) => sample.sequencePhase === "LandingBurn");
+  if (landing >= 0) {
+    events.push({ id: "burn", label: "LANDING BURN", short: "BURN", index: landing, timeS: frames[landing].timeS, priority: 6 });
+  }
+  const last = frames.length - 1;
+  const impact = frames[last].impactFlag;
+  if (impact === "nominal") {
+    events.push({ id: "touchdown", label: "TOUCHDOWN", short: "TD", index: last, timeS: frames[last].timeS, priority: 7 });
+  } else if (impact === "RUD") {
+    events.push({ id: "impact", label: "RUD / IMPACT", short: "RUD", index: last, timeS: frames[last].timeS, priority: 7 });
+  }
+  events.sort((a, b) => a.timeS - b.timeS || b.priority - a.priority);
+  const kept: FlightEvent[] = [];
+  for (const event of events) {
+    const clash = kept.find((prior) => Math.abs(prior.timeS - event.timeS) < 0.5);
+    if (!clash) {
+      kept.push(event);
+      continue;
+    }
+    if (event.priority > clash.priority) kept[kept.indexOf(clash)] = event;
+  }
+  kept.sort((a, b) => a.timeS - b.timeS);
+  return kept;
+}
+
 export function AresInstrument() {
   const [body, setBody] = useState<"earth" | "mars">("earth");
   const [origin, setOrigin] = useState<"surface" | "entry">("surface");
@@ -138,6 +423,8 @@ export function AresInstrument() {
   const [pitchErrorDeg, setPitchErrorDeg] = useState<0 | 5>(0);
   const [weathercock, setWeathercock] = useState(false);
   const [index, setIndex] = useState<number | "end">("end");
+  const [view, setView] = useState<DeckView>("pilot");
+  const [overridesOpen, setOverridesOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [chartReady, setChartReady] = useState(false);
   const playRef = useRef<number | null>(null);
@@ -166,7 +453,10 @@ export function AresInstrument() {
         const entryState = marsEntryOrDefault(entrySpeed, entryPropellant, entryGamma);
         const tuned = entryState !== MARS_ENTRY_INTERFACE;
         if (terminal === "default" || terminal === "early") {
-          const profile = terminal === "early" ? EARLY_TERMINAL_SEQUENCE : DEFAULT_TERMINAL_SEQUENCE;
+          const profile = {
+            ...(terminal === "early" ? EARLY_TERMINAL_SEQUENCE : DEFAULT_TERMINAL_SEQUENCE),
+            flipControllerEnabled: controller,
+          };
           if (guidance === "proportional") {
             const config = { ...profile, guidanceMode: "Proportional" as const };
             return tuned
@@ -232,6 +522,36 @@ export function AresInstrument() {
     playRef.current = null;
   }
 
+  function seek(frameAt: number) {
+    stopPlayback();
+    setIndex(frameAt);
+  }
+
+  function applyPreset(preset: MissionPreset) {
+    const next = preset.snapshot;
+    stopPlayback();
+    setBody(next.body);
+    setOrigin(next.origin);
+    setMode(next.mode);
+    setProgram(next.program);
+    setEngine(next.engine);
+    setCoast(next.coast);
+    setTerminal(next.terminal);
+    setHorizontal(next.horizontal);
+    setGuidance(next.guidance);
+    setEntrySpeed(next.entrySpeed);
+    setEntryPropellant(next.entryPropellant);
+    setEntryGamma(next.entryGamma);
+    setSubsteps(next.substeps);
+    setBodyRate(next.bodyRate);
+    setBodyAxis(next.bodyAxis);
+    setGimbalDeg(next.gimbalDeg);
+    setController(next.controller);
+    setPitchErrorDeg(next.pitchErrorDeg);
+    setWeathercock(next.weathercock);
+    setIndex(0);
+  }
+
   function replay() {
     stopPlayback();
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -287,9 +607,49 @@ export function AresInstrument() {
   const proportional = terminalArmed && guidance === "proportional";
   const fixedFraction = terminalArmed && !proportional ? (report.terminal?.config.horizontalFraction ?? 0) : 0;
   const horizLive = terminalArmed && guidance !== "proportional";
+  const showDeck = view !== "telemetry";
+  const showData = view !== "pilot";
+  const overridesShown = view === "telemetry" || overridesOpen;
+  const mission: MissionSnapshot = {
+    body,
+    origin,
+    mode,
+    program,
+    engine,
+    coast,
+    terminal,
+    horizontal,
+    guidance,
+    entrySpeed,
+    entryPropellant,
+    entryGamma,
+    substeps,
+    bodyRate,
+    bodyAxis,
+    gimbalDeg,
+    controller,
+    pitchErrorDeg,
+    weathercock,
+  };
+  const matchedPreset = MISSION_PRESETS.find((preset) => sameMission(mission, preset.snapshot)) ?? null;
+  const events = useMemo(() => flightEvents(report.frames), [report]);
+  const activeEvent = [...events].reverse().find((event) => event.index <= frameIndex) ?? null;
+  const eventSpan = Math.max(1, report.frames.length - 1);
+  const labeledEvents = new Set<string>();
+  {
+    let cursor = -1;
+    for (const event of events) {
+      const along = event.index / eventSpan;
+      if (cursor < 0 || along - cursor >= 0.08) {
+        labeledEvents.add(event.id);
+        cursor = along;
+      }
+    }
+    if (activeEvent) labeledEvents.add(activeEvent.id);
+  }
 
   return (
-    <main className="mx-auto min-h-screen w-full max-w-5xl px-4 py-5 pb-16 sm:px-6">
+    <main className="mx-auto min-h-screen w-full max-w-5xl px-4 py-5 pb-48 sm:px-6 sm:pb-16">
       <header className="border-b border-border pb-5">
         <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div>
@@ -319,73 +679,7 @@ export function AresInstrument() {
                     : "Mars GNC · Pass 1"}
             </p>
             <h1 className="mt-1 font-mono text-3xl leading-none text-fg sm:text-4xl">ARES CORE</h1>
-            <p className="mt-2 max-w-xl text-sm text-pretty text-muted">
-              {weathercock ? null : body === "mars"
-                ? origin === "entry"
-                  ? terminal === "default"
-                    ? proportional
-                      ? "Proportional landing law after the 3 km gate. The share is clamp(horizontal speed / 500 m/s, 0, 0.75) and is held for each 0.02 s step. Throttle stays 60%."
-                      : fixedFraction > 0
-                      ? "Terminal sequence armed. Coast to 3 km, then a powered flip at 60% thrust. The pitch loop holds the nose within 5° of local vertical before the landing burn aims between local up and the anti-horizontal direction."
-                      : "Terminal sequence armed. Coast to 3 km. The flip holds 60% thrust along body +Y and the pitch loop drives that axis onto local vertical. The landing burn starts only inside 5°. Radial speed within 2 m/s and horizontal speed within 0.5 m/s is nominal. An impact before that gate is a RUD."
-                    : terminal === "early"
-                      ? proportional
-                        ? "Proportional landing law after the 5 km gate, then full thrust. The share is clamp(horizontal speed / 500 m/s, 0, 0.75). The flip is the same powered pitch loop."
-                        : fixedFraction > 0
-                        ? "Earlier gate at 5 km, powered flip, then full thrust with the scheduled horizontal share. The touchdown gate is unchanged."
-                        : "Earlier gate at 5 km, then the same powered flip and a 100% vertical burn. The touchdown gate is unchanged. Vertical thrust does not cancel horizontal speed."
-                      : entryTuned
-                        ? `Entry ${formatFixed(entrySpeed, 0)} m/s at ${formatFixed(entryGamma, 1)}°, ${formatFixed(entryPropellant, 0)} kg. Altitude stays 125 km. Engines stay off until a terminal sequence is armed.`
-                        : mode === "vacuum"
-                    ? "Entry interface with gravity and atmosphere off. 6 km/s at −12° holds a straight line. Engines stay off."
-                    : coast === "kepler"
-                      ? "125 km, 6,000 m/s, −12°. Engines off. After the capture instant the arc is drag-free Kepler and specific energy stays constant."
-                      : "125 km, 6,000 m/s, −12°, 50 t of propellant left. Engines off for 300 s. Numerical coast keeps the exponential Mars atmosphere."
-                  : coast === "kepler"
-                    ? "Kepler coast is armed, but the surface engine is still burning, so this run stays on RK4."
-                    : mode === "vacuum"
-                      ? "Mars selected with gravity and atmosphere off. Pure +Y thrust for 60 seconds."
-                      : "Mars surface. μ = 4.282837×10¹³ m³/s², ρ = 0.020 exp(−h / 11,100). Pure +Y thrust for 60 seconds. J2 is off."
-                : report.analyticKepler
-                ? program === "pitch"
-                  ? "Cutoff at 60 s, then a drag-free Kepler arc to 120 s. Horizontal speed and flight-path angle follow the captured orbit. Energy stays constant."
-                  : mode === "vacuum"
-                    ? "Cutoff at 60 s. With gravity off the analytic step is a straight line at constant speed."
-                    : "Cutoff at 60 s on the verified Earth burn, then universal-variable Kepler to 120 s. Drag is zero after the element capture."
-                : engine === "cutoff"
-                ? program === "pitch"
-                  ? "Pitch-over, then cutoff at 60 s. Coast to 120 s. Horizontal speed remains after the engine stops."
-                  : mode === "vacuum"
-                    ? "Cutoff at 60 s with gravity and atmosphere off. The coast is a straight constant-velocity line."
-                    : "Cutoff at 60 s. Thrust and mass flow stop. Coast to 120 s under gravity and drag."
-                : program === "pitch"
-                  ? mode === "vacuum"
-                    ? "Pitch program with gravity and atmosphere off. Thrust stays +Y for 20 s, then leaves it at 1.0 deg/s."
-                    : "Open-loop pitch: inertial +Y for 20 s, then 1.0 deg/s toward +X."
-                : coast === "kepler"
-                  ? "Kepler coast is armed, but thrust is still commanded, so this run stays on the verified RK4 burn."
-                  : mode === "vacuum"
-                    ? "Gravity and atmosphere are off. Inertial speed must match the ideal rocket equation within 0.1%."
-                    : "Sea-level Earth, point-mass gravity, exponential air. 100% thrust along inertial +Y for 90 seconds."}
-              {weathercock || pitchErrorDeg > 0 || controller || gimbalDeg > 0 || bodyRate === 0
-                ? ""
-                : bodyAxis === "tumble"
-                  ? mode === "vacuum"
-                    ? ` Torque-free tumble at ${bodyRate.toFixed(2)} rad/s on a ${CYLINDER_HEIGHT_M} m × ${CYLINDER_RADIUS_M} m cylinder. External torque is zero. ωx and ωz exchange while ωy holds. |L| is conserved at constant mass. Translation matches ω = 0.`
-                    : ` Tumble at ${bodyRate.toFixed(2)} rad/s. ωy holds. In vacuum the exchange is torque-free. In air the center of pressure, ${COP_AXIAL_OFFSET_M} m aft, adds a restoring Mz when the nose leaves the velocity vector.`
-                  : mode === "vacuum"
-                    ? ` Principal spin ${bodyRate.toFixed(2)} rad/s about body +${bodyAxis.toUpperCase()}. External torque is zero, so this rate stays on the axis. Translation matches ω = 0.`
-                    : ` Principal spin ${bodyRate.toFixed(2)} rad/s about body +${bodyAxis.toUpperCase()}. The rate stays on the axis while the angle of attack is zero. A lateral velocity brings in the restoring aero moment.`}
-              {pitchErrorDeg > 0
-                ? ` ${controller ? "Attitude hold" : "Open loop"} from a ${pitchErrorDeg}° pitch error. δ = −(${ATTITUDE_KP} θ + ${ATTITUDE_KD} ωz), stopped at ±${((GIMBAL_LIMIT_RAD * 180) / Math.PI).toFixed(0)}°. A zero error leaves the sealed burn unchanged. Controller off forces δ = 0.`
-                : weathercock
-                ? ` Engines off, gravity off, sea-level air. The nose starts 5° off a 100 m/s +Y velocity. The center of pressure is ${COP_AXIAL_OFFSET_M} m aft of the CoM, so a positive angle of attack produces a negative Mz and the nose weathervanes back through zero. Vacuum and zero angle of attack leave the translational baselines unchanged.`
-                : !controller && gimbalDeg > 0
-                ? ` Gimbal ${gimbalDeg.toFixed(2)}° from body +Y toward +X${bodyRate > 0 ? `, with the ${bodyRate.toFixed(2)} rad/s body rate still on the vehicle` : ""}. Thrust acts ${THRUST_AXIAL_OFFSET_M} m aft of the CoM, so M = r × F and αz = Mz / Izz from rest. Zero gimbal restores the torque-free model and the translational baselines.`
-                : controller
-                ? " Pitch hold is armed. δ = −(Kp θ + Kd ωz) about body Z, clamped to ±5°. With no pitch error and no body rate the command is zero and the burn matches the sealed baseline."
-                : ""}
-            </p>
+
           </div>
           <div
             className={clsx(
@@ -400,9 +694,197 @@ export function AresInstrument() {
             </div>
           </div>
         </div>
+        <div className="mt-4 grid grid-cols-3 gap-px overflow-hidden rounded-md border border-border bg-border" role="radiogroup" aria-label="View mode">
+          <ViewModeButton active={view === "pilot"} onClick={() => setView("pilot")}>
+            Pilot Deck
+          </ViewModeButton>
+          <ViewModeButton active={view === "telemetry"} onClick={() => setView("telemetry")}>
+            Telemetry Data
+          </ViewModeButton>
+          <ViewModeButton active={view === "split"} onClick={() => setView("split")}>
+            Split View
+          </ViewModeButton>
+        </div>
       </header>
 
-      <section className="mt-5 flex flex-col gap-4 sm:flex-row sm:flex-wrap">
+      {showDeck ? (
+        <div
+          className={clsx(
+            "mt-5",
+            view === "split" &&
+              "sticky top-0 z-20 -mx-4 border-b border-border bg-bg/95 px-4 pt-3 pb-3 backdrop-blur-sm sm:static sm:mx-0 sm:border-0 sm:bg-transparent sm:px-0 sm:pt-0 sm:pb-0 sm:backdrop-blur-none",
+          )}
+        >
+          <FmaBar frame={frame} controller={controller} proportional={proportional} gimbalDeg={gimbalDeg} />
+          <section
+            className={clsx(
+              "mt-3 rounded-md border border-border bg-surface p-3",
+              view === "split" ? "sm:hidden" : "hidden",
+            )}
+            aria-label="Primary flight display"
+          >
+            <FlightTapes frame={frame} compact>
+              <Navball frame={frame} size={120} />
+            </FlightTapes>
+          </section>
+          <section
+            className={clsx(
+              "rounded-md border border-border bg-surface p-3 sm:p-4",
+              view === "split" ? "mt-5 hidden sm:block" : "mt-3",
+            )}
+            aria-label="Primary flight display"
+          >
+            <FlightTapes frame={frame}>
+              <div className="flex min-w-0 flex-col gap-4 py-1">
+                <Navball frame={frame} />
+                <div>
+                  <div className="text-xs tracking-widest text-muted uppercase">Mission elapsed</div>
+                  <div className="mt-1 font-mono text-3xl tabular-nums text-fg">T+ {formatMet(frame.timeS)}</div>
+                  <div className="mt-2 font-mono text-sm tabular-nums text-primary">{flightCallout(frame, proportional, fixedFraction)}</div>
+                </div>
+                <dl className="grid grid-cols-2 gap-x-4 gap-y-3">
+                  <div>
+                    <dt className="text-xs tracking-widest text-muted uppercase">Flight path</dt>
+                    <dd className="mt-1 font-mono text-xl tabular-nums text-fg">{formatFixed(frame.flightPathDeg, 2)}°</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs tracking-widest text-muted uppercase">Pitch</dt>
+                    <dd className="mt-1 font-mono text-xl tabular-nums text-fg">{formatFixed((frame.pitchAngleRad * 180) / Math.PI, 2)}°</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs tracking-widest text-muted uppercase">Horizontal</dt>
+                    <dd className="mt-1 font-mono text-xl tabular-nums text-fg">{formatFixed(frame.horizontalMps, 1)}</dd>
+                    <dd className="text-sm text-muted">m/s</dd>
+                  </div>
+                  <div>
+                    <dt className="text-xs tracking-widest text-muted uppercase">{frame.sequencePhase ? "Radial" : "Vertical"}</dt>
+                    <dd className="mt-1 font-mono text-xl tabular-nums text-fg">
+                      {formatFixed(frame.sequencePhase ? (frame.radialMps ?? 0) : frame.verticalMps, 1)}
+                    </dd>
+                    <dd className="text-sm text-muted">{frame.sequencePhase ? "m/s · up" : "m/s · +Y"}</dd>
+                  </div>
+                </dl>
+              </div>
+            </FlightTapes>
+          </section>
+        </div>
+      ) : null}
+      <p className="mt-2 max-w-xl text-sm text-pretty text-muted">
+        {weathercock ? null : body === "mars"
+          ? origin === "entry"
+            ? terminal === "default"
+              ? proportional
+                ? "Proportional landing law after the 3 km gate. The share is clamp(horizontal speed / 500 m/s, 0, 0.75) and is held for each 0.02 s step. Throttle stays 60%."
+                : fixedFraction > 0
+                ? "Terminal sequence armed. Coast to 3 km, then a powered flip at 60% thrust. The pitch loop holds the nose within 5° of local vertical before the landing burn aims between local up and the anti-horizontal direction."
+                : "Terminal sequence armed. Coast to 3 km. The flip holds 60% thrust along body +Y and the pitch loop drives that axis onto local vertical. The landing burn starts only inside 5°. Radial speed within 2 m/s and horizontal speed within 0.5 m/s is nominal. An impact before that gate is a RUD."
+              : terminal === "early"
+                ? proportional
+                  ? "Proportional landing law after the 5 km gate, then full thrust. The share is clamp(horizontal speed / 500 m/s, 0, 0.75). The flip is the same powered pitch loop."
+                  : fixedFraction > 0
+                  ? "Earlier gate at 5 km, powered flip, then full thrust with the scheduled horizontal share. The touchdown gate is unchanged."
+                  : "Earlier gate at 5 km, then the same powered flip and a 100% vertical burn. The touchdown gate is unchanged. Vertical thrust does not cancel horizontal speed."
+                : entryTuned
+                  ? `Entry ${formatFixed(entrySpeed, 0)} m/s at ${formatFixed(entryGamma, 1)}°, ${formatFixed(entryPropellant, 0)} kg. Altitude stays 125 km. Engines stay off until a terminal sequence is armed.`
+                  : mode === "vacuum"
+              ? "Entry interface with gravity and atmosphere off. 6 km/s at −12° holds a straight line. Engines stay off."
+              : coast === "kepler"
+                ? "125 km, 6,000 m/s, −12°. Engines off. After the capture instant the arc is drag-free Kepler and specific energy stays constant."
+                : "125 km, 6,000 m/s, −12°, 50 t of propellant left. Engines off for 300 s. Numerical coast keeps the exponential Mars atmosphere."
+            : coast === "kepler"
+              ? "Kepler coast is armed, but the surface engine is still burning, so this run stays on RK4."
+              : mode === "vacuum"
+                ? "Mars selected with gravity and atmosphere off. Pure +Y thrust for 60 seconds."
+                : "Mars surface. μ = 4.282837×10¹³ m³/s², ρ = 0.020 exp(−h / 11,100). Pure +Y thrust for 60 seconds. J2 is off."
+          : report.analyticKepler
+          ? program === "pitch"
+            ? "Cutoff at 60 s, then a drag-free Kepler arc to 120 s. Horizontal speed and flight-path angle follow the captured orbit. Energy stays constant."
+            : mode === "vacuum"
+              ? "Cutoff at 60 s. With gravity off the analytic step is a straight line at constant speed."
+              : "Cutoff at 60 s on the verified Earth burn, then universal-variable Kepler to 120 s. Drag is zero after the element capture."
+          : engine === "cutoff"
+          ? program === "pitch"
+            ? "Pitch-over, then cutoff at 60 s. Coast to 120 s. Horizontal speed remains after the engine stops."
+            : mode === "vacuum"
+              ? "Cutoff at 60 s with gravity and atmosphere off. The coast is a straight constant-velocity line."
+              : "Cutoff at 60 s. Thrust and mass flow stop. Coast to 120 s under gravity and drag."
+          : program === "pitch"
+            ? mode === "vacuum"
+              ? "Pitch program with gravity and atmosphere off. Thrust stays +Y for 20 s, then leaves it at 1.0 deg/s."
+              : "Open-loop pitch: inertial +Y for 20 s, then 1.0 deg/s toward +X."
+          : coast === "kepler"
+            ? "Kepler coast is armed, but thrust is still commanded, so this run stays on the verified RK4 burn."
+            : mode === "vacuum"
+              ? "Gravity and atmosphere are off. Inertial speed must match the ideal rocket equation within 0.1%."
+              : "Sea-level Earth, point-mass gravity, exponential air. 100% thrust along inertial +Y for 90 seconds."}
+        {weathercock || pitchErrorDeg > 0 || controller || gimbalDeg > 0 || bodyRate === 0
+          ? ""
+          : bodyAxis === "tumble"
+            ? mode === "vacuum"
+              ? ` Torque-free tumble at ${bodyRate.toFixed(2)} rad/s on a ${CYLINDER_HEIGHT_M} m × ${CYLINDER_RADIUS_M} m cylinder. External torque is zero. ωx and ωz exchange while ωy holds. |L| is conserved at constant mass. Translation matches ω = 0.`
+              : ` Tumble at ${bodyRate.toFixed(2)} rad/s. ωy holds. In vacuum the exchange is torque-free. In air the center of pressure, ${COP_AXIAL_OFFSET_M} m aft, adds a restoring Mz when the nose leaves the velocity vector.`
+            : mode === "vacuum"
+              ? ` Principal spin ${bodyRate.toFixed(2)} rad/s about body +${bodyAxis.toUpperCase()}. External torque is zero, so this rate stays on the axis. Translation matches ω = 0.`
+              : ` Principal spin ${bodyRate.toFixed(2)} rad/s about body +${bodyAxis.toUpperCase()}. The rate stays on the axis while the angle of attack is zero. A lateral velocity brings in the restoring aero moment.`}
+        {pitchErrorDeg > 0
+          ? ` ${controller ? "Attitude hold" : "Open loop"} from a ${pitchErrorDeg}° pitch error. δ = −(${ATTITUDE_KP} θ + ${ATTITUDE_KD} ωz), stopped at ±${((GIMBAL_LIMIT_RAD * 180) / Math.PI).toFixed(0)}°. A zero error leaves the sealed burn unchanged. Controller off forces δ = 0.`
+          : weathercock
+          ? ` Engines off, gravity off, sea-level air. The nose starts 5° off a 100 m/s +Y velocity. The center of pressure is ${COP_AXIAL_OFFSET_M} m aft of the CoM, so a positive angle of attack produces a negative Mz and the nose weathervanes back through zero. Vacuum and zero angle of attack leave the translational baselines unchanged.`
+          : !controller && gimbalDeg > 0
+          ? ` Gimbal ${gimbalDeg.toFixed(2)}° from body +Y toward +X${bodyRate > 0 ? `, with the ${bodyRate.toFixed(2)} rad/s body rate still on the vehicle` : ""}. Thrust acts ${THRUST_AXIAL_OFFSET_M} m aft of the CoM, so M = r × F and αz = Mz / Izz from rest. Zero gimbal restores the torque-free model and the translational baselines.`
+          : controller
+          ? " Pitch hold is armed. δ = −(Kp θ + Kd ωz) about body Z, clamped to ±5°. With no pitch error and no body rate the command is zero and the burn matches the sealed baseline."
+          : ""}
+      </p>
+
+      <div className="mt-5">
+        <div className="mb-2 flex items-center justify-between gap-3">
+          <div className="text-xs tracking-widest text-muted uppercase">Mission director</div>
+          <div
+            className={clsx(
+              "rounded-md border px-2 py-1 font-mono text-xs tracking-widest uppercase",
+              matchedPreset ? "border-primary text-primary" : "border-border text-muted",
+            )}
+          >
+            {matchedPreset ? matchedPreset.label : "Custom"}
+          </div>
+        </div>
+        <div className="flex gap-2 overflow-x-auto pb-1" role="radiogroup" aria-label="Mission preset">
+          {MISSION_PRESETS.map((preset) => {
+            const selected = matchedPreset?.id === preset.id;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => applyPreset(preset)}
+                className={clsx(
+                  "h-11 shrink-0 rounded-full border px-3 text-xs tracking-wide",
+                  selected ? "border-primary bg-primary text-bg" : "border-border bg-surface text-fg",
+                )}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="mt-5 rounded-md border border-border bg-surface">
+        {view === "telemetry" ? null : (
+          <button
+            type="button"
+            aria-expanded={overridesOpen}
+            onClick={() => setOverridesOpen((open) => !open)}
+            className="flex min-h-11 w-full items-center justify-between gap-3 px-4 text-left text-xs tracking-widest text-muted uppercase"
+          >
+            Manual overrides
+            <ChevronDown className={clsx("size-4 shrink-0", overridesOpen && "rotate-180")} aria-hidden="true" />
+          </button>
+        )}
+        {overridesShown ? (
+      <section className="flex flex-col gap-4 px-4 pt-3 pb-4 sm:flex-row sm:flex-wrap" aria-label="Manual overrides">
         <div className="sm:w-48">
           <div className="mb-2 text-xs tracking-widest text-muted uppercase">Body</div>
           <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border" role="radiogroup" aria-label="Primary body">
@@ -611,7 +1093,114 @@ export function AresInstrument() {
           </div>
         </div>
       </section>
+        ) : null}
+      </div>
 
+      {showDeck ? (
+        <section className="mt-4 rounded-md border border-border bg-surface p-4" aria-label="Burn chart">
+          <div className="mb-3 flex items-baseline justify-between gap-3">
+            <h2 className="text-sm tracking-widest text-muted uppercase">Trajectory</h2>
+            <div className="flex gap-3 font-mono text-xs text-muted">
+              <span className="text-primary">Altitude km</span>
+              <span className="text-fg">Speed m/s</span>
+            </div>
+          </div>
+          {chartReady ? (
+            <BurnChart data={chartData} timeS={frame.timeS} />
+          ) : (
+            <div className="flex h-52 items-end border-b border-border text-sm text-muted">Altitude and speed</div>
+          )}
+        </section>
+      ) : null}
+
+      <section
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-border bg-surface/95 px-3 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] backdrop-blur-sm sm:static sm:inset-auto sm:mt-4 sm:rounded-md sm:border sm:bg-surface sm:p-4 sm:backdrop-blur-none"
+        aria-label="Timeline"
+      >
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <label className="text-xs tracking-widest text-muted uppercase" htmlFor="burn-scrub">
+              Scrub the burn
+            </label>
+            <div className="font-mono text-lg tabular-nums text-fg">T+ {formatMet(frame.timeS)}</div>
+          </div>
+          <button
+            type="button"
+            onClick={replay}
+            className="inline-flex h-11 shrink-0 items-center gap-2 rounded-md border border-border bg-bg px-3 text-sm text-fg"
+          >
+            <RotateCcw className="size-4" aria-hidden="true" />
+            Replay
+          </button>
+        </div>
+        {events.length > 0 ? (
+          <div className="mt-2 flex gap-2 overflow-x-auto pb-1 sm:hidden" role="group" aria-label="Flight events">
+            {events.map((event) => {
+              const hot = activeEvent?.id === event.id;
+              return (
+                <button
+                  key={event.id}
+                  type="button"
+                  aria-pressed={hot}
+                  onClick={() => seek(event.index)}
+                  className={clsx(
+                    "min-h-11 shrink-0 rounded-full border px-3 font-mono text-xs tracking-wide",
+                    hot ? "border-primary bg-primary text-bg" : "border-border bg-bg text-fg",
+                  )}
+                >
+                  {event.short}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+        <div className="relative">
+          <input
+            id="burn-scrub"
+            type="range"
+            min={0}
+            max={Math.max(0, report.frames.length - 1)}
+            step={1}
+            value={frameIndex}
+            aria-valuetext={`T+ ${formatMet(frame.timeS)}`}
+            onChange={(event) => {
+              seek(Number(event.target.value));
+            }}
+          />
+          {events.length > 0 ? (
+            <div className="pointer-events-none absolute inset-x-0 top-1/2 hidden -translate-y-1/2 sm:block">
+              {events.map((event) => {
+                const hot = activeEvent?.id === event.id;
+                const left = (event.index / eventSpan) * 100;
+                return (
+                  <button
+                    key={event.id}
+                    type="button"
+                    onClick={() => seek(event.index)}
+                    aria-label={`${event.label}, T+ ${formatMet(event.timeS)}`}
+                    className="pointer-events-auto absolute flex -translate-x-1/2 flex-col items-center"
+                    style={{ left: `${left}%` }}
+                  >
+                    <span className={clsx("h-3 w-px", hot ? "bg-primary" : "bg-muted")} />
+                    {labeledEvents.has(event.id) ? (
+                      <span className={clsx("mt-1 font-mono text-xs tracking-wide whitespace-nowrap", hot ? "text-primary" : "text-muted")}>
+                        {event.short}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+        <div className="flex justify-between font-mono text-xs tabular-nums text-muted">
+          <span>{formatTick(0)}</span>
+          <span>{formatTick(report.endTimeS / 2)}</span>
+          <span>{formatTick(report.endTimeS)}</span>
+        </div>
+      </section>
+
+      {showData ? (
       <section className="mt-5 grid gap-4 lg:grid-cols-2">
         <div className="rounded-md border border-border bg-surface p-4">
           <div className="flex items-baseline justify-between gap-3">
@@ -621,29 +1210,7 @@ export function AresInstrument() {
             </div>
             <div className="text-right">
               <div className="text-xs tracking-widest text-primary uppercase">Engine on</div>
-              <div className="mt-1 font-mono text-sm tabular-nums text-fg">
-                {frame.sequencePhase
-                  ? frame.impactFlag === "nominal"
-                    ? "Touchdown · nominal"
-                    : frame.impactFlag === "RUD"
-                      ? "Touchdown · RUD"
-                      : frame.sequencePhase === "LandingBurn"
-                        ? proportional
-                          ? `Prop · hf ${formatFixed(frame.horizontalFraction ?? 0, 2)}`
-                          : fixedFraction > 0
-                            ? `Aim · ${formatFixed(frame.thrustPitchFromVerticalDeg ?? 0, 1)}° off up`
-                            : `Vertical · ${formatFixed((frame.thrustN / 15_000_000) * 100, 0)}%`
-                        : frame.sequencePhase === "Flip"
-                          ? `Flip · ${formatFixed(frame.thrustPitchFromVerticalDeg ?? 0, 1)}° from up`
-                          : frame.sequencePhase === "Complete"
-                            ? "Sequence complete"
-                            : "Coast · thrust 0"
-                  : frame.engineState === 0
-                  ? "Cutoff · thrust 0"
-                  : frame.thrustPitchDeg === 0
-                    ? "+Y · 100%"
-                    : `${formatFixed(frame.thrustPitchDeg, 2)}° from +Y`}
-              </div>
+              <div className="mt-1 font-mono text-sm tabular-nums text-fg">{flightCallout(frame, proportional, fixedFraction)}</div>
             </div>
           </div>
           <div className="mt-6">
@@ -782,56 +1349,13 @@ export function AresInstrument() {
           </p>
         </div>
       </section>
+      ) : null}
 
-      <section className="mt-4 rounded-md border border-border bg-surface p-4">
-        <div className="flex items-center justify-between gap-3">
-          <label className="text-xs tracking-widest text-muted uppercase" htmlFor="burn-scrub">
-            Scrub the burn
-          </label>
-          <button
-            type="button"
-            onClick={replay}
-            className="inline-flex h-11 items-center gap-2 rounded-md border border-border bg-bg px-3 text-sm text-fg"
-          >
-            <RotateCcw className="size-4" aria-hidden="true" />
-            Replay
-          </button>
-        </div>
-        <input
-          id="burn-scrub"
-          type="range"
-          min={0}
-          max={Math.max(0, report.frames.length - 1)}
-          step={1}
-          value={frameIndex}
-          aria-valuetext={`T+ ${formatMet(frame.timeS)}`}
-          onChange={(event) => {
-            stopPlayback();
-            setIndex(Number(event.target.value));
-          }}
-        />
-        <div className="flex justify-between font-mono text-xs tabular-nums text-muted">
-          <span>{formatTick(0)}</span>
-          <span>{formatTick(report.endTimeS / 2)}</span>
-          <span>{formatTick(report.endTimeS)}</span>
-        </div>
-      </section>
-
+      {showData ? (
+      <>
       <section className="mt-4 grid gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,0.85fr)]">
         <div className="rounded-md border border-border bg-surface p-4">
-          <div className="mb-3 flex items-baseline justify-between gap-3">
-            <h2 className="text-sm tracking-widest text-muted uppercase">Trajectory</h2>
-            <div className="flex gap-3 font-mono text-xs text-muted">
-              <span className="text-primary">Altitude km</span>
-              <span className="text-fg">Speed m/s</span>
-            </div>
-          </div>
-          {chartReady ? (
-            <BurnChart data={chartData} timeS={frame.timeS} />
-          ) : (
-            <div className="flex h-52 items-end border-b border-border text-sm text-muted">Altitude and speed</div>
-          )}
-          <div className="mt-4 flex items-center gap-4 border-t border-border pt-4">
+          <div className="flex items-center gap-4">
             <AttitudeTriad w={frame.quaternionW} x={frame.quaternionX} y={frame.quaternionY} z={frame.quaternionZ} />
             <div className="min-w-0 flex-1">
               <div className="text-xs tracking-widest text-muted uppercase">Attitude</div>
@@ -1105,6 +1629,8 @@ export function AresInstrument() {
           })}
         </ul>
       </section>
+      </>
+      ) : null}
     </main>
   );
 }

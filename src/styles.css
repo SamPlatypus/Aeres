@@ -130,6 +130,9 @@
   --color-fg: #ebe6dc;
   --color-muted: #8e968f;
   --color-primary: #e07a3d;
+  --color-nominal: #3ecf8e;
+  --color-sky: #14343d;
+  --color-ground: #8a4632;
   --color-border: #2c3531;
   --radius-md: 0.5rem;
 }

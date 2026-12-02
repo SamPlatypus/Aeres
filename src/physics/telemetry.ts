@@ -97,6 +97,13 @@ export interface TelemetryFrame {
   controllerEnabled: boolean;
   /** Rotation angle of the attitude relative to the initial quaternion, rad in [0, 2π). */
   rotationAngleRad: number;
+  /**
+   * Inertial unit radial (local up). Stamped from position.
+   * Frames that never pass through stampAttitude leave these unset; the navball then uses inertial +Y.
+   */
+  localUpX?: number;
+  localUpY?: number;
+  localUpZ?: number;
 }
 
 export function frameFromForce(
@@ -210,6 +217,16 @@ export function stampAttitude(frame: TelemetryFrame, state: VehicleState): Telem
   frame.aeroMomentZ = aero.z;
   frame.pitchAngleRad = pitchErrorRad(state.attitude);
   frame.controllerEnabled = state.controllerEnabled;
+  const radial = state.position.normalized;
+  if (radial.x === 0 && radial.y === 0 && radial.z === 0) {
+    frame.localUpX = 0;
+    frame.localUpY = 1;
+    frame.localUpZ = 0;
+  } else {
+    frame.localUpX = radial.x;
+    frame.localUpY = radial.y;
+    frame.localUpZ = radial.z;
+  }
   return frame;
 }
 
