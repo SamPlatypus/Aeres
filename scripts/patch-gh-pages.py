@@ -19,7 +19,7 @@ for hfile in ["index.html", "404.html"]:
 
     # Rewrite absolute paths to /Aeres/ prefix
     html = re.sub(
-        r'(href|src)=["']/(assets/|manifest\.webmanifest|favicon\.svg|icons/|fonts/|pass1/|__grok/)',
+        r'''(href|src)=["']/(assets/|manifest\.webmanifest|favicon\.svg|icons/|fonts/|pass1/|__grok/)''',
         r'\1="/Aeres/\2',
         html
     )
@@ -46,7 +46,7 @@ sp = os.path.join(dist_dir, "sw.js")
 if os.path.exists(sp):
     with open(sp, "r", encoding="utf-8") as f:
         sw = f.read()
-    sw = re.sub(r'["']/(manifest\.webmanifest|favicon\.svg|icons/|fonts/)', r'"/Aeres/\1', sw)
+    sw = re.sub(r'''["']/(manifest\.webmanifest|favicon\.svg|icons/|fonts/)''', r'"/Aeres/\1', sw)
     sw = sw.replace('"/"', '"/Aeres/"')
     sw = sw.replace("'//'", "'/Aeres/'")
     sw = sw.replace('pathname === "/sw.js"', 'pathname === "/Aeres/sw.js"')
@@ -56,18 +56,18 @@ if os.path.exists(sp):
 # 4. Rewrite JS bundles
 for js in glob.glob(os.path.join(dist_dir, "assets", "*.js")):
     with open(js, "r", encoding="utf-8") as f:
-        code = f.read()
-    code = re.sub(
-        r'register\([`"']/sw\.js[`"'],\s*\{\s*scope:\s*[`"']/[`"']\s*\}\)',
+        code_js = f.read()
+    code_js = re.sub(
+        r'''register\([`"']/sw\.js[`"'],\s*\{\s*scope:\s*[`"']/[^`"']*[`"']\s*\}\)''',
         'register("/Aeres/sw.js", { scope: "/Aeres/" })',
-        code
+        code_js
     )
-    code = re.sub(
-        r'serviceWorker\.register\([`"']/sw\.js[`"']',
+    code_js = re.sub(
+        r'''serviceWorker\.register\([`"']/sw\.js[`"']''',
         'serviceWorker.register("/Aeres/sw.js"',
-        code
+        code_js
     )
     with open(js, "w", encoding="utf-8") as f:
-        f.write(code)
+        f.write(code_js)
 
 print("Successfully rewrote subpath links for /Aeres/")
