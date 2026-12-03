@@ -67,6 +67,12 @@ for js in glob.glob(os.path.join(dist_dir, "assets", "*.js")):
         'serviceWorker.register("/Aeres/sw.js"',
         code_js
     )
+    # Vite's preload helper turns a relative "assets/*.js" dep into a
+    # root-absolute "/assets/*.js" URL via `return "/" + dep`.
+    code_js = code_js.replace("return`/`+", "return`/Aeres/`+")
+    code_js = code_js.replace('return"/"+', 'return"/Aeres/"+')
+    code_js = code_js.replace("return'/'+", "return'/Aeres/'+")
+    code_js = re.sub(r'(?<!/Aeres)([`"\'])/assets/', r'\1/Aeres/assets/', code_js)
     with open(js, "w", encoding="utf-8") as f:
         f.write(code_js)
 

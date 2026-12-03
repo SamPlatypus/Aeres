@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { clsx } from "clsx";
 import { ChevronDown, Copy, Download, RotateCcw } from "lucide-react";
 import { BurnChart, type BurnPoint } from "@/components/burn-chart";
+import { GodModeView } from "@/components/god-mode/GodModeView";
 import { FlightTapes } from "@/components/instruments/flight-tapes";
 import { Navball } from "@/components/instruments/navball";
 import { G0_MPS2, VACUUM_ISP_S } from "@/physics/constants";
@@ -137,7 +138,7 @@ function flightCallout(frame: TelemetryFrame, proportional: boolean, fixedFracti
   return `${formatFixed(frame.thrustPitchDeg, 2)}° from +Y`;
 }
 
-type DeckView = "pilot" | "telemetry" | "split";
+type DeckView = "pilot" | "telemetry" | "split" | "god";
 
 const VACUUM_THRUST_N = 15_000_000;
 
@@ -607,8 +608,8 @@ export function AresInstrument() {
   const proportional = terminalArmed && guidance === "proportional";
   const fixedFraction = terminalArmed && !proportional ? (report.terminal?.config.horizontalFraction ?? 0) : 0;
   const horizLive = terminalArmed && guidance !== "proportional";
-  const showDeck = view !== "telemetry";
-  const showData = view !== "pilot";
+  const showDeck = view === "pilot" || view === "split";
+  const showData = view === "telemetry" || view === "split";
   const overridesShown = view === "telemetry" || overridesOpen;
   const mission: MissionSnapshot = {
     body,
@@ -694,7 +695,7 @@ export function AresInstrument() {
             </div>
           </div>
         </div>
-        <div className="mt-4 grid grid-cols-3 gap-px overflow-hidden rounded-md border border-border bg-border" role="radiogroup" aria-label="View mode">
+        <div className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border sm:grid-cols-4" role="radiogroup" aria-label="View mode">
           <ViewModeButton active={view === "pilot"} onClick={() => setView("pilot")}>
             Pilot Deck
           </ViewModeButton>
@@ -704,8 +705,13 @@ export function AresInstrument() {
           <ViewModeButton active={view === "split"} onClick={() => setView("split")}>
             Split View
           </ViewModeButton>
+          <ViewModeButton active={view === "god"} onClick={() => setView("god")}>
+            God Mode
+          </ViewModeButton>
         </div>
       </header>
+
+      {view === "god" ? <GodModeView frames={report.frames} body={body} frameIndex={frameIndex} /> : null}
 
       {showDeck ? (
         <div

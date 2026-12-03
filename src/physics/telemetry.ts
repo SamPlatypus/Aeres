@@ -24,6 +24,10 @@ export interface TelemetryFrame {
   flightPathDeg: number;
   thrustPitchDeg: number;
   radiusM: number;
+  /** Inertial position, metres. The same vector already passed into frameFromForce. */
+  positionX: number;
+  positionY: number;
+  positionZ: number;
   /** 1 while thrusting, 0 after cutoff. */
   engineState: number;
   /** Seconds after cutoff. 0 while the engine is on, and 0 at the cutoff instant. */
@@ -140,6 +144,9 @@ export function frameFromForce(
     flightPathDeg: flightPathAngleDeg(position, velocity),
     thrustPitchDeg,
     radiusM: position.magnitude,
+    positionX: position.x,
+    positionY: position.y,
+    positionZ: position.z,
     engineState,
     timeSinceCutoffS,
     specificEnergyM2S2,
