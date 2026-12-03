@@ -340,7 +340,7 @@ function sameMission(left: MissionSnapshot, right: MissionSnapshot): boolean {
   );
 }
 
-interface FlightEvent {
+export interface FlightEvent {
   id: string;
   label: string;
   short: string;
@@ -711,7 +711,7 @@ export function AresInstrument() {
         </div>
       </header>
 
-      {view === "god" ? <GodModeView frames={report.frames} body={body} frameIndex={frameIndex} /> : null}
+      {view === "god" ? <GodModeView frames={report.frames} body={body} frameIndex={frameIndex} events={events} /> : null}
 
       {showDeck ? (
         <div
