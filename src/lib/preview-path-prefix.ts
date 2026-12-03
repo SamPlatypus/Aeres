@@ -34,8 +34,18 @@ export function prefixRewrite(prefix: string): LocationRewrite {
   };
 }
 
+export function hostedPathPrefix(hostname: string, pathname: string): string | undefined {
+  const preview = previewPathPrefix(hostname, pathname);
+  if (preview) return preview;
+  const host = hostname.toLowerCase();
+  if ((host === "github.io" || host.endsWith(".github.io")) && (pathname === "/Aeres" || pathname.startsWith("/Aeres/"))) {
+    return "/Aeres";
+  }
+  return undefined;
+}
+
 export function previewPathRewrite(): LocationRewrite | undefined {
   if (typeof window === "undefined") return undefined;
-  const prefix = previewPathPrefix(window.location.hostname, window.location.pathname);
+  const prefix = hostedPathPrefix(window.location.hostname, window.location.pathname);
   return prefix ? prefixRewrite(prefix) : undefined;
 }
