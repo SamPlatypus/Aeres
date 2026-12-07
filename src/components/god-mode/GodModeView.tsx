@@ -15,6 +15,12 @@ const CAMERA_HINT: Record<CameraMode, string> = {
   horizon: "Local vertical is up. Drag to orbit.",
 };
 
+const COARSE_HINT: Record<CameraMode, string> = {
+  overview: "Drag to orbit. Pinch to zoom.",
+  chase: "Following vehicle. Drag to orbit.",
+  horizon: "Local vertical is up. Drag to orbit.",
+};
+
 interface Corridor {
   positions: Float32Array;
   originX: number;
@@ -124,6 +130,9 @@ export function GodModeView({
   const [cameraMode, setCameraMode] = useState<CameraMode>("overview");
   const cameraModeRef = useRef<CameraMode>("overview");
   const [failed, setFailed] = useState(false);
+  const [coarse, setCoarse] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const [sceneKey, setSceneKey] = useState(0);
   indexRef.current = frameIndex;
   cameraModeRef.current = cameraMode;
   const radiusM = body === "mars" ? MARS_RADIUS_M : EARTH_RADIUS_M;
@@ -131,11 +140,20 @@ export function GodModeView({
   const bodyName = body === "mars" ? "Mars" : "Earth";
 
   useEffect(() => {
+    const query = window.matchMedia("(pointer: coarse)");
+    const apply = () => setCoarse(query.matches);
+    apply();
+    query.addEventListener("change", apply);
+    return () => query.removeEventListener("change", apply);
+  }, []);
+
+  useEffect(() => {
     const host = hostRef.current;
     if (!host || !corridor) return;
     let alive = true;
     let dispose = () => {};
     setFailed(false);
+    setPaused(false);
 
     void (async () => {
       try {
@@ -154,7 +172,12 @@ export function GodModeView({
         const height = Math.max(1, host.clientHeight);
         const camera = new THREE.PerspectiveCamera(45, width / height, Math.max(1, corridor.spanM * 0.001), corridor.radiusM * 8);
         const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, powerPreference: "high-performance" });
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        const pointerQuery = window.matchMedia("(pointer: coarse)");
+        let coarsePointer = pointerQuery.matches;
+        const dpr = window.devicePixelRatio || 1;
+        let ratio = Math.min(dpr, coarsePointer ? 1.5 : 2);
+        if (ratio < 1) ratio = 1;
+        renderer.setPixelRatio(ratio);
         renderer.setSize(width, height, false);
         renderer.setClearColor(CLEAR, 1);
         renderer.domElement.className = "block h-full w-full";
@@ -315,16 +338,55 @@ export function GodModeView({
         camera.up.set(0, 1, 0);
         camera.lookAt(focus);
 
-        const render = () => {
-          renderer.render(scene, camera);
-          labels.render(scene, camera);
+        const perfOn = new URLSearchParams(window.location.search).get("perf") === "1";
+        let perfEl: HTMLDivElement | null = null;
+        if (perfOn) {
+          perfEl = document.createElement("div");
+          perfEl.className = "pointer-events-none absolute bottom-3 left-3 z-10 rounded-md border border-border bg-surface/95 px-2 py-1 font-mono text-[11px] text-fg";
+          host.appendChild(perfEl);
+        }
+        const samples: number[] = [];
+        let raf = 0;
+        let acceptFrames = true;
+        let resize = () => {};
+        const requestRender = () => {
+          if (!acceptFrames || raf !== 0) return;
+          raf = requestAnimationFrame(() => {
+            raf = 0;
+            if (!acceptFrames) return;
+            const started = performance.now();
+            renderer.render(scene, camera);
+            const elapsed = performance.now() - started;
+            labels.render(scene, camera);
+            samples.push(elapsed);
+            if (samples.length > 30) samples.shift();
+            if (samples.length === 30) {
+              let sum = 0;
+              for (const sample of samples) sum += sample;
+              if (sum / 30 > 12 && ratio > 1) {
+                const next = ratio > 1.5 ? 1.5 : ratio > 1.25 ? 1.25 : 1;
+                if (next < ratio) {
+                  ratio = next;
+                  renderer.setPixelRatio(ratio);
+                  samples.length = 0;
+                  resize();
+                }
+              }
+            }
+            if (perfEl) {
+              let sum = 0;
+              for (const sample of samples) sum += sample;
+              const average = samples.length ? sum / samples.length : elapsed;
+              const info = renderer.info.render;
+              perfEl.textContent = `${average.toFixed(1)} ms · ${ratio.toFixed(2)}x · ${info.calls} calls · ${info.triangles} tris`;
+            }
+          });
         };
         let controls = new orbitMod.OrbitControls(camera, renderer.domElement);
         let activeMin = defaultMin;
         let mode: CameraMode = "overview";
         let playIndex = 0;
         let tracking = false;
-        let loggedPad = false;
         const overviewPosition = new THREE.Vector3();
         const overviewTarget = new THREE.Vector3();
         const point = new THREE.Vector3();
@@ -343,23 +405,30 @@ export function GodModeView({
         const rebuildControls = () => {
           const position = camera.position.clone();
           const target = controls.target.clone();
-          controls.removeEventListener("change", render);
+          controls.removeEventListener("change", requestRender);
           controls.dispose();
           controls = new orbitMod.OrbitControls(camera, renderer.domElement);
           controls.enableDamping = false;
+          controls.rotateSpeed = coarsePointer ? 0.6 : 1;
           controls.minDistance = activeMin;
           controls.maxDistance = maxDistance;
           controls.target.copy(target);
-          controls.addEventListener("change", render);
+          controls.addEventListener("change", requestRender);
           camera.position.copy(position);
           controls.update();
         };
 
         controls.enableDamping = false;
+        controls.rotateSpeed = coarsePointer ? 0.6 : 1;
         controls.minDistance = defaultMin;
         controls.maxDistance = maxDistance;
         controls.target.copy(focus);
-        controls.addEventListener("change", render);
+        controls.addEventListener("change", requestRender);
+        const onPointer = () => {
+          coarsePointer = pointerQuery.matches;
+          controls.rotateSpeed = coarsePointer ? 0.6 : 1;
+        };
+        pointerQuery.addEventListener("change", onPointer);
         controls.update();
         overviewPosition.copy(camera.position);
         overviewTarget.copy(controls.target);
@@ -433,14 +502,9 @@ export function GodModeView({
             camera.up.copy(up);
             horizonPose();
             rebuildControls();
-            if (!loggedPad && playIndex === 0) {
-              loggedPad = true;
-              const finite = [camera.position.x, camera.position.y, camera.position.z].every(Number.isFinite);
-              console.log("horizon pad camera", camera.position.toArray(), finite);
-            }
           }
           tracking = true;
-          render();
+          requestRender();
         };
 
         const maxThrust = frames.reduce((peak, sample) => Math.max(peak, sample.thrustN), 0);
@@ -480,18 +544,13 @@ export function GodModeView({
             } else {
               controls.update();
             }
-            if (!loggedPad && clamped === 0 && mode === "horizon") {
-              loggedPad = true;
-              const finite = [camera.position.x, camera.position.y, camera.position.z].every(Number.isFinite);
-              console.log("horizon pad camera", camera.position.toArray(), finite);
-            }
           }
-          render();
+          requestRender();
         };
         playheadRef.current = setPlayhead;
         setCameraModeRef.current = applyMode;
 
-        const resize = () => {
+        resize = () => {
           const nextWidth = Math.max(1, host.clientWidth);
           const nextHeight = Math.max(1, host.clientHeight);
           camera.aspect = nextWidth / nextHeight;
@@ -500,8 +559,20 @@ export function GodModeView({
           labels.setSize(nextWidth, nextHeight);
           material.resolution.set(nextWidth, nextHeight);
           flownMaterial.resolution.set(nextWidth, nextHeight);
-          render();
+          requestRender();
         };
+        const onContextLost = (event: Event) => {
+          event.preventDefault();
+          acceptFrames = false;
+          if (raf) cancelAnimationFrame(raf);
+          raf = 0;
+          setPaused(true);
+        };
+        const onContextRestored = () => {
+          setSceneKey((key) => key + 1);
+        };
+        renderer.domElement.addEventListener("webglcontextlost", onContextLost);
+        renderer.domElement.addEventListener("webglcontextrestored", onContextRestored);
         const observer = new ResizeObserver(resize);
         observer.observe(host);
         setPlayhead(indexRef.current);
@@ -511,11 +582,18 @@ export function GodModeView({
         dispose = () => {
           if (disposed) return;
           disposed = true;
+          acceptFrames = false;
+          if (raf) cancelAnimationFrame(raf);
+          raf = 0;
           playheadRef.current = null;
           setCameraModeRef.current = null;
           observer.disconnect();
-          controls.removeEventListener("change", render);
+          pointerQuery.removeEventListener("change", onPointer);
+          renderer.domElement.removeEventListener("webglcontextlost", onContextLost);
+          renderer.domElement.removeEventListener("webglcontextrestored", onContextRestored);
+          controls.removeEventListener("change", requestRender);
           controls.dispose();
+          perfEl?.remove();
           geometry.dispose();
           material.dispose();
           flownGeometry.dispose();
@@ -546,41 +624,58 @@ export function GodModeView({
       setCameraModeRef.current = null;
       dispose();
     };
-  }, [body, corridor, events, frames]);
+  }, [body, corridor, events, frames, sceneKey]);
 
   useEffect(() => {
     playheadRef.current?.(frameIndex);
   }, [frameIndex]);
 
   return (
-    <section className="relative mt-5 h-[70vh] min-h-96 overflow-hidden rounded-md border border-border bg-bg" aria-label={`${bodyName} trajectory`}>
+    <section
+      className={`relative mt-5 overflow-hidden rounded-md border border-border bg-bg ${coarse ? "h-[55svh] max-h-[480px] min-h-80" : "h-[70vh] min-h-96"}`}
+      aria-label={`${bodyName} trajectory`}
+    >
       <div ref={hostRef} className="absolute inset-0 touch-none" />
-      <div className="pointer-events-none absolute top-3 left-3 rounded-md border border-border bg-surface/95 px-3 py-2">
-        <div className="text-xs tracking-widest text-muted uppercase">God mode</div>
-        <div className="mt-1 font-mono text-sm text-fg">
-          {bodyName}
-          {corridor ? ` · ${formatScale(corridor.altitudeScale)}` : ""}
+      <div className="pointer-events-none absolute inset-x-3 top-3 z-10 flex flex-col items-start gap-2 sm:flex-row sm:items-start sm:justify-between">
+        <div className="max-w-full rounded-md border border-border bg-surface/95 px-3 py-2">
+          <div className="text-xs tracking-widest text-muted uppercase">God mode</div>
+          <div className="mt-1 font-mono text-sm text-fg">
+            {bodyName}
+            {corridor ? ` · ${formatScale(corridor.altitudeScale)}` : ""}
+          </div>
+          <div className="mt-1 text-xs text-muted">{(coarse ? COARSE_HINT : CAMERA_HINT)[cameraMode]}</div>
+          {failed ? <div className="mt-1 text-xs text-primary">Scene failed to start.</div> : null}
         </div>
-        <div className="mt-1 text-xs text-muted">{CAMERA_HINT[cameraMode]}</div>
-        {failed ? <div className="mt-1 text-xs text-primary">Scene failed to start.</div> : null}
+        <div className="pointer-events-auto flex overflow-hidden rounded-md border border-border bg-surface/95" role="group" aria-label="Camera">
+          {(["overview", "chase", "horizon"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={cameraMode === mode}
+              onClick={() => {
+                cameraModeRef.current = mode;
+                setCameraMode(mode);
+                setCameraModeRef.current?.(mode);
+              }}
+              className={`min-h-9 px-3 text-xs tracking-wide ${cameraMode === mode ? "bg-primary text-bg" : "text-fg"}`}
+            >
+              {mode === "overview" ? "Overview" : mode === "chase" ? "Chase" : "Horizon"}
+            </button>
+          ))}
+        </div>
       </div>
-      <div className="pointer-events-auto absolute top-3 right-3 flex overflow-hidden rounded-md border border-border bg-surface/95" role="group" aria-label="Camera">
-        {(["overview", "chase", "horizon"] as const).map((mode) => (
-          <button
-            key={mode}
-            type="button"
-            aria-pressed={cameraMode === mode}
-            onClick={() => {
-              cameraModeRef.current = mode;
-              setCameraMode(mode);
-              setCameraModeRef.current?.(mode);
-            }}
-            className={`min-h-9 px-3 text-xs tracking-wide ${cameraMode === mode ? "bg-primary text-bg" : "text-fg"}`}
-          >
-            {mode === "overview" ? "Overview" : mode === "chase" ? "Chase" : "Horizon"}
-          </button>
-        ))}
-      </div>
+      {paused ? (
+        <button
+          type="button"
+          className="absolute inset-0 z-20 flex items-center justify-center bg-bg/80 px-6 text-center text-sm text-fg"
+          onClick={() => {
+            setPaused(false);
+            setSceneKey((key) => key + 1);
+          }}
+        >
+          3D view paused. Tap to restart.
+        </button>
+      ) : null}
     </section>
   );
 }
