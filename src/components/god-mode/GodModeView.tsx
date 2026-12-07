@@ -7,6 +7,14 @@ const MARS_COLOR = 0x8a4632;
 const TRAJECTORY_COLOR = 0xe07a3d;
 const CLEAR = 0x0e1110;
 
+type CameraMode = "overview" | "chase" | "horizon";
+
+const CAMERA_HINT: Record<CameraMode, string> = {
+  overview: "Drag to orbit. Scroll to zoom.",
+  chase: "Following vehicle. Drag to orbit around it.",
+  horizon: "Local vertical is up. Drag to orbit.",
+};
+
 interface Corridor {
   positions: Float32Array;
   originX: number;
@@ -111,9 +119,13 @@ export function GodModeView({
 }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const playheadRef = useRef<((index: number) => void) | null>(null);
+  const setCameraModeRef = useRef<((mode: CameraMode) => void) | null>(null);
   const indexRef = useRef(frameIndex);
+  const [cameraMode, setCameraMode] = useState<CameraMode>("overview");
+  const cameraModeRef = useRef<CameraMode>("overview");
   const [failed, setFailed] = useState(false);
   indexRef.current = frameIndex;
+  cameraModeRef.current = cameraMode;
   const radiusM = body === "mars" ? MARS_RADIUS_M : EARTH_RADIUS_M;
   const corridor = useMemo(() => buildCorridor(frames, radiusM), [frames, radiusM]);
   const bodyName = body === "mars" ? "Mars" : "Earth";
@@ -296,25 +308,146 @@ export function GodModeView({
 
         const box = new THREE.Box3().setFromArray(corridor.positions);
         const focus = box.getCenter(new THREE.Vector3());
+        const planetCentre = new THREE.Vector3(-corridor.originX, -corridor.originY, -corridor.originZ);
+        const defaultMin = Math.max(corridor.radiusM * 0.002, corridor.spanM * 0.05);
+        const maxDistance = corridor.radiusM * 4;
         camera.position.set(focus.x + corridor.spanM * 0.85, focus.y + corridor.spanM * 0.2, focus.z + corridor.spanM);
         camera.up.set(0, 1, 0);
         camera.lookAt(focus);
-
-        const controls = new orbitMod.OrbitControls(camera, renderer.domElement);
-        controls.target.copy(focus);
-        controls.enableDamping = false;
-        controls.minDistance = Math.max(corridor.radiusM * 0.002, corridor.spanM * 0.05);
-        controls.maxDistance = corridor.radiusM * 4;
-        controls.update();
 
         const render = () => {
           renderer.render(scene, camera);
           labels.render(scene, camera);
         };
+        let controls = new orbitMod.OrbitControls(camera, renderer.domElement);
+        let activeMin = defaultMin;
+        let mode: CameraMode = "overview";
+        let playIndex = 0;
+        let tracking = false;
+        let loggedPad = false;
+        const overviewPosition = new THREE.Vector3();
+        const overviewTarget = new THREE.Vector3();
+        const point = new THREE.Vector3();
+        const up = new THREE.Vector3();
+        const track = new THREE.Vector3();
+        const horizontal = new THREE.Vector3();
+        const side = new THREE.Vector3();
+        const scratch = new THREE.Vector3();
+        const bodyForward = new THREE.Vector3();
+        const delta = new THREE.Vector3();
+        const offset = new THREE.Vector3();
+        const upNow = new THREE.Vector3();
+        const turn = new THREE.Quaternion();
+        const DEG = Math.PI / 180;
+
+        const rebuildControls = () => {
+          const position = camera.position.clone();
+          const target = controls.target.clone();
+          controls.removeEventListener("change", render);
+          controls.dispose();
+          controls = new orbitMod.OrbitControls(camera, renderer.domElement);
+          controls.enableDamping = false;
+          controls.minDistance = activeMin;
+          controls.maxDistance = maxDistance;
+          controls.target.copy(target);
+          controls.addEventListener("change", render);
+          camera.position.copy(position);
+          controls.update();
+        };
+
+        controls.enableDamping = false;
+        controls.minDistance = defaultMin;
+        controls.maxDistance = maxDistance;
+        controls.target.copy(focus);
+        controls.addEventListener("change", render);
+        controls.update();
+        overviewPosition.copy(camera.position);
+        overviewTarget.copy(controls.target);
+
+        const perpendicular = (normal: typeof up, out: typeof up) => {
+          scratch.set(Math.abs(normal.x) < 0.9 ? 1 : 0, Math.abs(normal.x) < 0.9 ? 0 : 1, 0);
+          return out.copy(scratch).cross(normal).normalize();
+        };
+        const horizontalOf = (vector: typeof up, normal: typeof up, out: typeof up) => {
+          out.copy(vector).addScaledVector(normal, -vector.dot(normal));
+          if (out.lengthSq() < 1e-8) return null;
+          return out.normalize();
+        };
+        const basis = (index: number) => {
+          const i = Math.max(0, Math.min(last, index));
+          point.set(corridor.positions[i * 3], corridor.positions[i * 3 + 1], corridor.positions[i * 3 + 2]);
+          up.copy(point).sub(planetCentre);
+          if (up.lengthSq() < 1e-8) up.set(0, 1, 0);
+          else up.normalize();
+          const prev = Math.max(0, i - 1);
+          const next = Math.min(last, i + 1);
+          track.set(
+            corridor.positions[next * 3] - corridor.positions[prev * 3],
+            corridor.positions[next * 3 + 1] - corridor.positions[prev * 3 + 1],
+            corridor.positions[next * 3 + 2] - corridor.positions[prev * 3 + 2],
+          );
+          if (track.lengthSq() < 1e-8) {
+            bodyForward.set(0, 1, 0).applyQuaternion(glyph.quaternion);
+            if (!horizontalOf(bodyForward, up, track)) perpendicular(up, track);
+          } else {
+            track.normalize();
+          }
+          if (!horizontalOf(track, up, horizontal)) {
+            bodyForward.set(0, 1, 0).applyQuaternion(glyph.quaternion);
+            if (!horizontalOf(bodyForward, up, horizontal)) perpendicular(up, horizontal);
+          }
+          side.crossVectors(up, horizontal);
+          if (side.lengthSq() < 1e-8) perpendicular(up, side);
+          else side.normalize();
+        };
+        const chasePose = () => {
+          controls.target.copy(point);
+          camera.position.copy(point).addScaledVector(horizontal, -8 * length).addScaledVector(up, 3 * length);
+        };
+        const horizonPose = () => {
+          controls.target.copy(point);
+          camera.position.copy(point).addScaledVector(side, 10 * length).addScaledVector(up, 1.5 * length);
+        };
+        const applyMode = (next: CameraMode) => {
+          if (mode === "horizon" && next !== "horizon") {
+            camera.up.set(0, 1, 0);
+            activeMin = defaultMin;
+            rebuildControls();
+          }
+          mode = next;
+          if (next === "overview") {
+            activeMin = defaultMin;
+            controls.minDistance = activeMin;
+            camera.position.copy(overviewPosition);
+            controls.target.copy(overviewTarget);
+            controls.update();
+          } else if (next === "chase") {
+            activeMin = 1.5 * length;
+            controls.minDistance = activeMin;
+            basis(playIndex);
+            chasePose();
+            controls.update();
+          } else {
+            activeMin = defaultMin;
+            basis(playIndex);
+            camera.up.copy(up);
+            horizonPose();
+            rebuildControls();
+            if (!loggedPad && playIndex === 0) {
+              loggedPad = true;
+              const finite = [camera.position.x, camera.position.y, camera.position.z].every(Number.isFinite);
+              console.log("horizon pad camera", camera.position.toArray(), finite);
+            }
+          }
+          tracking = true;
+          render();
+        };
+
         const maxThrust = frames.reduce((peak, sample) => Math.max(peak, sample.thrustN), 0);
         const attitude = new THREE.Quaternion();
         const setPlayhead = (index: number) => {
           const clamped = Math.max(0, Math.min(last, index));
+          playIndex = clamped;
           const sample = frames[clamped];
           glyph.position.set(corridor.positions[clamped * 3], corridor.positions[clamped * 3 + 1], corridor.positions[clamped * 3 + 2]);
           attitude.set(sample.quaternionX, sample.quaternionY, sample.quaternionZ, sample.quaternionW);
@@ -323,14 +456,40 @@ export function GodModeView({
           plumeScale.scale.y = maxThrust > 0 ? sample.thrustN / maxThrust : 0;
           plumePivot.visible = sample.thrustN > 0;
           flown.geometry.instanceCount = clamped;
-          let start = clamped;
+          let ribbonStart = clamped;
           const windowStart = sample.timeS - 30;
-          while (start > 0 && frames[start - 1].timeS >= windowStart) start -= 1;
-          ribbonGeometry.setDrawRange(start * 6, Math.max(0, clamped - start) * 6);
+          while (ribbonStart > 0 && frames[ribbonStart - 1].timeS >= windowStart) ribbonStart -= 1;
+          ribbonGeometry.setDrawRange(ribbonStart * 6, Math.max(0, clamped - ribbonStart) * 6);
+          if (tracking && (mode === "chase" || mode === "horizon")) {
+            basis(clamped);
+            upNow.copy(up);
+            delta.copy(point).sub(controls.target);
+            controls.target.add(delta);
+            camera.position.add(delta);
+            if (mode === "horizon") {
+              const drift = Math.acos(Math.min(1, Math.max(-1, camera.up.dot(upNow))));
+              if (drift > DEG) {
+                turn.setFromUnitVectors(camera.up, upNow);
+                offset.copy(camera.position).sub(controls.target).applyQuaternion(turn);
+                camera.up.copy(upNow);
+                camera.position.copy(controls.target).add(offset);
+                rebuildControls();
+              } else {
+                controls.update();
+              }
+            } else {
+              controls.update();
+            }
+            if (!loggedPad && clamped === 0 && mode === "horizon") {
+              loggedPad = true;
+              const finite = [camera.position.x, camera.position.y, camera.position.z].every(Number.isFinite);
+              console.log("horizon pad camera", camera.position.toArray(), finite);
+            }
+          }
           render();
         };
         playheadRef.current = setPlayhead;
-        controls.addEventListener("change", render);
+        setCameraModeRef.current = applyMode;
 
         const resize = () => {
           const nextWidth = Math.max(1, host.clientWidth);
@@ -346,12 +505,14 @@ export function GodModeView({
         const observer = new ResizeObserver(resize);
         observer.observe(host);
         setPlayhead(indexRef.current);
+        applyMode(cameraModeRef.current);
 
         let disposed = false;
         dispose = () => {
           if (disposed) return;
           disposed = true;
           playheadRef.current = null;
+          setCameraModeRef.current = null;
           observer.disconnect();
           controls.removeEventListener("change", render);
           controls.dispose();
@@ -382,6 +543,7 @@ export function GodModeView({
 
     return () => {
       alive = false;
+      setCameraModeRef.current = null;
       dispose();
     };
   }, [body, corridor, events, frames]);
@@ -399,8 +561,25 @@ export function GodModeView({
           {bodyName}
           {corridor ? ` · ${formatScale(corridor.altitudeScale)}` : ""}
         </div>
-        <div className="mt-1 text-xs text-muted">Drag to orbit. Scroll to zoom.</div>
+        <div className="mt-1 text-xs text-muted">{CAMERA_HINT[cameraMode]}</div>
         {failed ? <div className="mt-1 text-xs text-primary">Scene failed to start.</div> : null}
+      </div>
+      <div className="pointer-events-auto absolute top-3 right-3 flex overflow-hidden rounded-md border border-border bg-surface/95" role="group" aria-label="Camera">
+        {(["overview", "chase", "horizon"] as const).map((mode) => (
+          <button
+            key={mode}
+            type="button"
+            aria-pressed={cameraMode === mode}
+            onClick={() => {
+              cameraModeRef.current = mode;
+              setCameraMode(mode);
+              setCameraModeRef.current?.(mode);
+            }}
+            className={`min-h-9 px-3 text-xs tracking-wide ${cameraMode === mode ? "bg-primary text-bg" : "text-fg"}`}
+          >
+            {mode === "overview" ? "Overview" : mode === "chase" ? "Chase" : "Horizon"}
+          </button>
+        ))}
       </div>
     </section>
   );
