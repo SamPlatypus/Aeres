@@ -59,8 +59,10 @@ export interface TelemetryFrame {
   peakSpeedMps?: number;
   /** Landing-burn horizontal fraction. Absent means the Pass 6 vertical burn. */
   horizontalFraction?: number;
-  /** Set only while proportional horizontal opposition is commanding the landing burn. */
-  guidanceMode?: "Proportional";
+  /** Set while a landing guidance law is commanding. Absent on the fixed-fraction burn. */
+  guidanceMode?: "Proportional" | "Powered";
+  /** Powered-mode throttle command, 0 to 1. Absent unless that law is active. */
+  commandedThrottle?: number;
   /** Body-to-inertial quaternion, Hamilton scalar last in the name order w,x,y,z. */
   quaternionW: number;
   quaternionX: number;

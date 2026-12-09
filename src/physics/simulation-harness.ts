@@ -2,7 +2,7 @@ import { BURN_DURATION_S, DRY_MASS_KG, LOG_INTERVAL_S, MARS_ENTRY_END_S, MARS_SU
 import { commandThrottle, specificMechanicalEnergyM2S2, type CutoffCommand } from "./cutoff.ts";
 import { evaluateForces, stepRk4, advanceAttitude, type ForceEvaluation } from "./integrator-rk4.ts";
 import { keplerElements, propagateKepler, type KeplerElements } from "./kepler.ts";
-import { altitudeM, createEarthEnvironment, createMarsEnvironment, type PlanetaryEnvironment } from "./planetary-environment.ts";
+import { altitudeM, createEarthEnvironment, createMarsEnvironment, gravityMagnitudeMps2, type PlanetaryEnvironment } from "./planetary-environment.ts";
 import { effectiveGimbalRad, verticalTargetRad } from "./attitude-controller.ts";
 import { bodyThrustDirection } from "./cylinder-inertia.ts";
 import { pitchAngleDeg, thrustDirectionAt, type PitchProgram } from "./pitch-program.ts";
@@ -17,6 +17,7 @@ import {
   surfaceState,
   TerminalSequence,
   type ImpactAssessment,
+  type PoweredLandingStats,
   type TerminalCommand,
   type TerminalSequenceConfig,
 } from "./terminal-sequence.ts";
@@ -62,6 +63,8 @@ export interface SimulationReport {
     triggerTimeS: number | null;
     impact: ImpactAssessment | null;
     peakSpeedMps: number;
+    /** Present only for guidanceMode Powered. */
+    powered?: PoweredLandingStats;
   } | null;
 }
 
@@ -1091,13 +1094,20 @@ export function runMarsTerminalLanding(
   const frames: TelemetryFrame[] = [];
   const logLines: string[] = [];
   const mode = disableGravityAndAtmosphere ? "VACUUM" : "MARS";
-  const triggerLabel = config.triggerTimeS !== null ? `t:${config.triggerTimeS}` : `h:${config.triggerAltitudeM ?? "none"}`;
+  const triggerLabel =
+    config.guidanceMode === "Powered"
+      ? "powered"
+      : config.triggerTimeS !== null
+        ? `t:${config.triggerTimeS}`
+        : `h:${config.triggerAltitudeM ?? "none"}`;
   const proportional = config.guidanceMode === "Proportional";
   const rawFraction = config.horizontalFraction;
   const hfSuffix = !proportional && typeof rawFraction === "number" && rawFraction > 0 ? ` | hf=${(rawFraction > 1 ? 1 : rawFraction).toFixed(4)}` : "";
   const guideSuffix = proportional
     ? ` | guide=Proportional | k=${(config.proportionalGain ?? 1).toFixed(4)} | vref=${(config.proportionalSpeedRefMps ?? 500).toFixed(3)} | hf_max=${(config.maxHorizontalFraction ?? 0.75).toFixed(4)}`
-    : "";
+    : config.guidanceMode === "Powered"
+      ? " | guide=Powered"
+      : "";
   logLines.push(
     `ARES CORE mars terminal | mode=${mode} | body=Mars | trigger=${triggerLabel} | flip=${config.flipDurationS} s | flip_throttle=${config.flipThrottle} | landing_throttle=${config.landingThrottle} | dt=0.02 s${hfSuffix}${guideSuffix}`,
   );
@@ -1127,12 +1137,14 @@ export function runMarsTerminalLanding(
       height,
       state.attitude,
       state.angularVelocityBody.z,
+      poweredContext(state, env, propulsion),
     );
     const flipping = command.bodyThrust === true && config.flipControllerEnabled !== false;
+    const poweredAim = config.guidanceMode === "Powered" && flipping && command.aimTargetRad !== undefined;
     state = {
       ...state,
       controllerEnabled: flipping,
-      pitchTargetRad: flipping ? verticalTargetRad(state.position) : 0,
+      pitchTargetRad: poweredAim ? command.aimTargetRad ?? 0 : flipping ? verticalTargetRad(state.position) : 0,
       flipHold: flipping,
     };
     const phaseChanged = command.phase !== loggedPhase;
@@ -1177,6 +1189,7 @@ export function runMarsTerminalLanding(
         0,
         state.attitude,
         state.angularVelocityBody.z,
+        poweredContext(state, env, propulsion),
       );
       pushFrame(
         decorateTerminal(state, endTimeS, env, propulsion, impactCommand(config, state, hitCommand), impact, peak),
@@ -1186,6 +1199,7 @@ export function runMarsTerminalLanding(
     }
   }
 
+  const powered = sequence.poweredStats();
   return closeReport(
     state,
     initialVelocity,
@@ -1204,6 +1218,7 @@ export function runMarsTerminalLanding(
         triggerTimeS: sequence.triggerTimeS,
         impact,
         peakSpeedMps: peak,
+        ...(powered ? { powered } : {}),
       },
     },
   );
@@ -1211,6 +1226,9 @@ export function runMarsTerminalLanding(
 
 function impactCommand(config: TerminalSequenceConfig, state: VehicleState, command: TerminalCommand): TerminalCommand {
   const settled: TerminalCommand = { ...command, phase: "Complete", throttle: 0 };
+  if (config.guidanceMode === "Powered") {
+    return { ...settled, guidanceMode: "Powered", commandedThrottle: 0 };
+  }
   if (config.guidanceMode === "Proportional") {
     const fraction = proportionalHorizontalFraction(config, state.position, state.velocity);
     const up = state.position.magnitude > 0 ? state.position.normalized : Vector3d.up;
@@ -1270,9 +1288,23 @@ function decorateTerminal(
     peakSpeedMps,
     ...(command.guidanceMode === "Proportional"
       ? { guidanceMode: "Proportional" as const, horizontalFraction: command.horizontalFraction ?? 0 }
-      : command.horizontalFraction !== undefined && command.horizontalFraction > 0
-        ? { horizontalFraction: command.horizontalFraction }
-        : {}),
+      : command.guidanceMode === "Powered"
+        ? { guidanceMode: "Powered" as const, commandedThrottle: command.commandedThrottle ?? command.throttle }
+        : command.horizontalFraction !== undefined && command.horizontalFraction > 0
+          ? { horizontalFraction: command.horizontalFraction }
+          : {}),
+  };
+}
+
+function poweredContext(
+  state: VehicleState,
+  env: PlanetaryEnvironment,
+  propulsion: ReturnType<typeof createDefaultPropulsion>,
+) {
+  return {
+    massKg: state.totalMassKg,
+    maxThrustN: propulsion.maxVacuumThrustN,
+    gravityMps2: env.gravityEnabled ? gravityMagnitudeMps2(env, state.position) : 0,
   };
 }
 

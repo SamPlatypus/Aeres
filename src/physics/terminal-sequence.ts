@@ -1,4 +1,15 @@
 import {
+  POWERED_HEFF_FLOOR_M,
+  POWERED_HORIZONTAL_KD,
+  POWERED_HORIZONTAL_KP,
+  POWERED_IGNITION_MARGIN_M,
+  POWERED_LOW_SPEED_MPS,
+  POWERED_MAX_TILT_RAD,
+  POWERED_PLAN_THROTTLE,
+  POWERED_RADIAL_KD,
+  POWERED_RADIAL_KP,
+  POWERED_TERMINAL_ALTITUDE_M,
+  POWERED_TOUCHDOWN_RADIAL_MPS,
   TERMINAL_EARLY_ALTITUDE_M,
   TERMINAL_EARLY_THROTTLE,
   TERMINAL_FLIP_DURATION_S,
@@ -13,7 +24,7 @@ import {
 } from "./constants.ts";
 import { horizontalSpeedMps } from "./pitch-program.ts";
 import type { TelemetryFrame } from "./telemetry.ts";
-import { GIMBAL_LIMIT_RAD, gimbalCommandRad, verticalPitchErrorRad, verticalTargetRad } from "./attitude-controller.ts";
+import { GIMBAL_LIMIT_RAD, gimbalCommandRad, pitchAngleRad, pitchErrorRad, verticalPitchErrorRad, verticalTargetRad } from "./attitude-controller.ts";
 import { bodyThrustDirection } from "./cylinder-inertia.ts";
 import { QuaternionD } from "./quaternion.ts";
 import type { VehicleState } from "./vehicle-state.ts";
@@ -43,8 +54,9 @@ export interface TerminalSequenceConfig {
   /**
    * FixedFraction is the Pass 7 schedule. Omitted means FixedFraction.
    * Proportional sets the fraction from horizontal speed each step.
+   * Powered replaces the altitude gate with a suicide-burn ignition and a closed-loop landing.
    */
-  guidanceMode?: "FixedFraction" | "Proportional";
+  guidanceMode?: "FixedFraction" | "Proportional" | "Powered";
   /** Proportional gain. Default 1. Used only in Proportional mode. */
   proportionalGain?: number;
   /** Reference horizontal speed, m/s. Default 500. */
@@ -88,7 +100,14 @@ export interface TerminalCommand {
   /** Present only when a horizontal landing component is commanded. */
   horizontalFraction?: number;
   /** Present only on a proportional landing command. */
-  guidanceMode?: "Proportional";
+  guidanceMode?: "Proportional" | "Powered";
+  /** Powered-mode throttle command in [0, 1]. Absent on earlier guidance. */
+  commandedThrottle?: number;
+  /**
+   * Inertial pitch the PD is tracking, same convention as verticalTargetRad.
+   * Present on Powered flip and landing commands.
+   */
+  aimTargetRad?: number;
 }
 
 export interface ImpactAssessment {
@@ -124,6 +143,44 @@ function localUp(position: Vector3d): Vector3d {
   const radius = position.magnitude;
   if (!(radius > 0)) return Vector3d.up;
   return position.scale(1 / radius);
+}
+
+/** Inertial pitch of a direction, same convention as verticalTargetRad. */
+function directionTargetRad(direction: Vector3d): number {
+  const radius = direction.magnitude;
+  if (!(radius > 0)) return 0;
+  return Math.atan2(-direction.x / radius, direction.y / radius);
+}
+
+/** Fold the target next to the current pitch so the PD does not take the long way around ±π. */
+function nearestPitchTarget(attitude: QuaternionD, desiredRad: number): number {
+  const pitch = pitchAngleRad(attitude);
+  let target = desiredRad;
+  const turn = Math.PI;
+  while (target - pitch > turn) target -= 2 * turn;
+  while (pitch - target > turn) target += 2 * turn;
+  return target;
+}
+
+/**
+ * Distance to kill the current velocity thrusting against it at the planning throttle.
+ * Gravity's component along the velocity is included. Infinite when thrust cannot decelerate.
+ */
+function stoppingDistanceM(velocity: Vector3d, up: Vector3d, massKg: number, maxThrustN: number, gravityMps2: number): number {
+  const speed = velocity.magnitude;
+  if (!(speed > 0)) return 0;
+  const along = up.dot(velocity) / speed;
+  const thrustAccel = (POWERED_PLAN_THROTTLE * maxThrustN) / massKg;
+  const deceleration = thrustAccel + gravityMps2 * along;
+  if (!(deceleration > 1e-6)) return Number.POSITIVE_INFINITY;
+  return (speed * speed) / (2 * deceleration);
+}
+
+/** No minimum throttle. Values outside [0, 1] are only the clamp, not a throttle model. */
+function clampThrottle(throttle: number): number {
+  if (!(throttle > 0)) return 0;
+  if (throttle > 1) return 1;
+  return throttle;
 }
 
 /** Unit slerp. Antiparallel vectors rotate through a perpendicular so the flip stays defined. */
@@ -187,10 +244,43 @@ export function proportionalHorizontalFraction(config: TerminalSequenceConfig, p
  * Powered flip onto local vertical, then the landing burn.
  * The flip torque is the PD gimbal moment. Landing aim is unchanged.
  */
+export interface PoweredVehicleContext {
+  massKg: number;
+  maxThrustN: number;
+  /** Local gravitational acceleration, m/s². Positive. Zero with gravity off. */
+  gravityMps2: number;
+}
+
+export interface PoweredLandingStats {
+  ignitionAltitudeM: number | null;
+  peakAimErrorRad: number;
+  rmsAimErrorRad: number;
+  aimSamples: number;
+  throttleMin: number;
+  throttleMax: number;
+  gateOpenTimeS: number | null;
+  landingBurnTimeS: number | null;
+}
+
 export class TerminalSequence {
   readonly config: TerminalSequenceConfig;
   private triggerAtS: number | null = null;
   private aligned = false;
+  private ignitionAim: Vector3d | null = null;
+  private terminalLatched = false;
+  private terminalAltitudeM = 0;
+  private terminalRadialMps = 0;
+  private previousTimeS: number | null = null;
+  private previousHorizontalMps = 0;
+  private previousRadialMps = 0;
+  private aimErrorPeakRad = 0;
+  private aimErrorSumSq = 0;
+  private aimErrorCount = 0;
+  private commandedMin = Number.POSITIVE_INFINITY;
+  private commandedMax = Number.NEGATIVE_INFINITY;
+  ignitionAltitudeM: number | null = null;
+  gateOpenTimeS: number | null = null;
+  landingBurnTimeS: number | null = null;
 
   constructor(config: TerminalSequenceConfig) {
     this.config = config;
@@ -208,7 +298,11 @@ export class TerminalSequence {
     altitudeM: number,
     attitude: QuaternionD = QuaternionD.identity,
     omegaZ = 0,
+    context?: PoweredVehicleContext,
   ): TerminalCommand {
+    if (this.config.guidanceMode === "Powered") {
+      return this.poweredCommand(timeS, position, velocity, propellantKg, altitudeM, attitude, omegaZ, context);
+    }
     const up = localUp(position);
     if (this.triggerAtS === null) {
       const byTime = this.config.triggerTimeS !== null && timeS >= this.config.triggerTimeS;
@@ -277,6 +371,201 @@ export class TerminalSequence {
       pitchFromVerticalDeg: aim.pitchFromVerticalDeg,
       horizontalFraction: clamped,
     };
+  }
+
+  poweredStats(): PoweredLandingStats | null {
+    if (this.config.guidanceMode !== "Powered") return null;
+    return {
+      ignitionAltitudeM: this.ignitionAltitudeM,
+      peakAimErrorRad: this.aimErrorPeakRad,
+      rmsAimErrorRad: this.aimErrorCount > 0 ? Math.sqrt(this.aimErrorSumSq / this.aimErrorCount) : 0,
+      aimSamples: this.aimErrorCount,
+      throttleMin: Number.isFinite(this.commandedMin) ? this.commandedMin : 0,
+      throttleMax: Number.isFinite(this.commandedMax) ? this.commandedMax : 0,
+      gateOpenTimeS: this.gateOpenTimeS,
+      landingBurnTimeS: this.landingBurnTimeS,
+    };
+  }
+
+  /**
+   * Suicide-burn ignition, flip onto the ignition retrograde, then a body-following landing burn.
+   * Throttle has no floor: anything the law does not need is commanded as zero.
+   */
+  private poweredCommand(
+    timeS: number,
+    position: Vector3d,
+    velocity: Vector3d,
+    propellantKg: number,
+    altitudeM: number,
+    attitude: QuaternionD,
+    omegaZ: number,
+    context: PoweredVehicleContext | undefined,
+  ): TerminalCommand {
+    const up = localUp(position);
+    const massKg = context?.massKg ?? 0;
+    const maxThrustN = context?.maxThrustN ?? 0;
+    const gravityMps2 = context?.gravityMps2 ?? 0;
+    const speed = velocity.magnitude;
+    const radial = velocity.dot(up);
+    const horizontal = velocity.sub(up.scale(radial));
+    const horizontalSpeed = horizontal.magnitude;
+    const rates = this.poweredRates(timeS, horizontalSpeed, radial);
+
+    if (this.triggerAtS === null && altitudeM > 0 && massKg > 0 && maxThrustN > 0) {
+      const stopping = stoppingDistanceM(velocity, up, massKg, maxThrustN, gravityMps2);
+      if (stopping + POWERED_IGNITION_MARGIN_M >= altitudeM) {
+        this.triggerAtS = timeS;
+        this.ignitionAltitudeM = altitudeM;
+        this.ignitionAim = speed > 0 ? velocity.scale(-1 / speed) : up;
+      }
+    }
+
+    if (this.triggerAtS === null || timeS <= this.triggerAtS) {
+      this.rememberPowered(timeS, horizontalSpeed, radial);
+      return this.poweredCoast(up);
+    }
+
+    const cutoff = this.config.manualCutoffS !== null && timeS >= this.config.manualCutoffS;
+    if (cutoff || propellantKg <= 0) {
+      this.rememberPowered(timeS, horizontalSpeed, radial);
+      return this.poweredDone(up);
+    }
+
+    const armed = this.config.flipControllerEnabled !== false;
+    const flipAim = this.ignitionAim ?? up;
+    const flipTarget = nearestPitchTarget(attitude, directionTargetRad(flipAim));
+    if (!this.aligned && armed) {
+      const error = pitchErrorRad(attitude, flipTarget);
+      if (Math.abs(error) <= GIMBAL_LIMIT_RAD) {
+        this.aligned = true;
+        this.gateOpenTimeS = timeS;
+      }
+    }
+
+    if (!this.aligned) {
+      // A locked nozzle cannot steer. Burning the entry stack straight up at the
+      // interface turns the hitting hyperbola into a flyby, so the throttle stays
+      // shut and the impact is the real entry. An armed flip that misses the
+      // duration cap also drops to zero rather than burning the tanks dry.
+      const flipLimit = this.triggerAtS + this.config.flipDurationS;
+      const flipThrottle = armed && timeS <= flipLimit ? this.config.flipThrottle : 0;
+      const delta = armed ? gimbalCommandRad(attitude, omegaZ, flipTarget) : 0;
+      const direction = attitude.rotate(bodyThrustDirection(delta));
+      this.noteThrottle(flipThrottle);
+      this.rememberPowered(timeS, horizontalSpeed, radial);
+      return {
+        phase: "Flip",
+        throttle: flipThrottle,
+        direction,
+        pitchFromVerticalDeg: pitchFromVerticalDeg(direction, position),
+        bodyThrust: true,
+        guidanceMode: "Powered",
+        commandedThrottle: flipThrottle,
+        aimTargetRad: flipTarget,
+      };
+    }
+
+    const lowSpeed = speed <= POWERED_LOW_SPEED_MPS;
+    if (!this.terminalLatched && (altitudeM <= POWERED_TERMINAL_ALTITUDE_M || lowSpeed)) {
+      this.terminalLatched = true;
+      this.terminalAltitudeM = Math.max(altitudeM, 1);
+      this.terminalRadialMps = radial;
+    }
+
+    let aim: Vector3d;
+    let throttle: number;
+    if (!this.terminalLatched) {
+      aim = speed > 0 ? velocity.scale(-1 / speed) : up;
+      const effective = Math.max(altitudeM - POWERED_TERMINAL_ALTITUDE_M, POWERED_HEFF_FLOOR_M);
+      const accel = (speed * speed) / (2 * effective) + gravityMps2;
+      throttle = clampThrottle(maxThrustN > 0 ? (massKg * accel) / maxThrustN : 0);
+    } else {
+      const fraction = Math.max(0, Math.min(1, altitudeM / this.terminalAltitudeM));
+      const targetRadial = POWERED_TOUCHDOWN_RADIAL_MPS + (this.terminalRadialMps - POWERED_TOUCHDOWN_RADIAL_MPS) * fraction;
+      let tilt = POWERED_HORIZONTAL_KP * horizontalSpeed + POWERED_HORIZONTAL_KD * rates.horizontalDot;
+      if (tilt > POWERED_MAX_TILT_RAD) tilt = POWERED_MAX_TILT_RAD;
+      if (!(tilt > 0)) tilt = 0;
+      if (horizontalSpeed > 1e-8) {
+        const oppose = horizontal.scale(-1 / horizontalSpeed);
+        aim = up.scale(Math.cos(tilt)).add(oppose.scale(Math.sin(tilt))).normalized;
+      } else {
+        aim = up;
+      }
+      const upward = gravityMps2 + POWERED_RADIAL_KP * (targetRadial - radial) - POWERED_RADIAL_KD * rates.radialDot;
+      throttle = clampThrottle(maxThrustN > 0 ? (massKg * upward) / maxThrustN : 0);
+    }
+
+    const target = nearestPitchTarget(attitude, directionTargetRad(aim));
+    const delta = armed ? gimbalCommandRad(attitude, omegaZ, target) : 0;
+    const direction = attitude.rotate(bodyThrustDirection(delta));
+    this.noteThrottle(throttle);
+    this.noteAim(direction, aim);
+    this.rememberPowered(timeS, horizontalSpeed, radial);
+    if (this.landingBurnTimeS === null) this.landingBurnTimeS = timeS;
+    return {
+      phase: "LandingBurn",
+      throttle,
+      direction,
+      pitchFromVerticalDeg: pitchFromVerticalDeg(direction, position),
+      bodyThrust: true,
+      guidanceMode: "Powered",
+      commandedThrottle: throttle,
+      aimTargetRad: target,
+    };
+  }
+
+  private poweredCoast(up: Vector3d): TerminalCommand {
+    this.noteThrottle(0);
+    return {
+      phase: "Coast",
+      throttle: 0,
+      direction: up,
+      pitchFromVerticalDeg: 0,
+      guidanceMode: "Powered",
+      commandedThrottle: 0,
+    };
+  }
+
+  private poweredDone(up: Vector3d): TerminalCommand {
+    this.noteThrottle(0);
+    return {
+      phase: "Complete",
+      throttle: 0,
+      direction: up,
+      pitchFromVerticalDeg: 0,
+      guidanceMode: "Powered",
+      commandedThrottle: 0,
+    };
+  }
+
+  private poweredRates(timeS: number, horizontalSpeed: number, radial: number): { horizontalDot: number; radialDot: number } {
+    if (this.previousTimeS === null) return { horizontalDot: 0, radialDot: 0 };
+    const dt = Math.max(1e-6, timeS - this.previousTimeS);
+    return {
+      horizontalDot: (horizontalSpeed - this.previousHorizontalMps) / dt,
+      radialDot: (radial - this.previousRadialMps) / dt,
+    };
+  }
+
+  private rememberPowered(timeS: number, horizontalSpeed: number, radial: number) {
+    this.previousTimeS = timeS;
+    this.previousHorizontalMps = horizontalSpeed;
+    this.previousRadialMps = radial;
+  }
+
+  private noteThrottle(throttle: number) {
+    if (throttle < this.commandedMin) this.commandedMin = throttle;
+    if (throttle > this.commandedMax) this.commandedMax = throttle;
+  }
+
+  private noteAim(direction: Vector3d, aim: Vector3d) {
+    const scale = direction.magnitude * aim.magnitude;
+    if (!(scale > 0)) return;
+    const cosine = Math.max(-1, Math.min(1, direction.dot(aim) / scale));
+    const error = Math.acos(cosine);
+    if (error > this.aimErrorPeakRad) this.aimErrorPeakRad = error;
+    this.aimErrorSumSq += error * error;
+    this.aimErrorCount += 1;
   }
 }
 
@@ -379,6 +668,8 @@ export function formatTerminalSuffix(frame: TelemetryFrame): string {
   const burnOrImpact = phase === "LandingBurn" || frame.impactFlag === "nominal" || frame.impactFlag === "RUD";
   if (frame.guidanceMode === "Proportional" && burnOrImpact) {
     line += ` | guide=Proportional | hf=${fraction.toFixed(4)} | herr=${pitch.toFixed(4)} deg`;
+  } else if (frame.guidanceMode === "Powered" && burnOrImpact) {
+    line += ` | guide=Powered | thr=${(frame.commandedThrottle ?? 0).toFixed(4)}`;
   } else if (fraction > 0 && burnOrImpact) {
     line += ` | hf=${fraction.toFixed(4)} | herr=${pitch.toFixed(4)} deg`;
   }
