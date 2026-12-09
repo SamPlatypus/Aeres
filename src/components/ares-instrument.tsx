@@ -4,6 +4,7 @@ import { ChevronDown, Copy, Download, RotateCcw } from "lucide-react";
 import { BurnChart, type BurnPoint } from "@/components/burn-chart";
 import { GodModeView } from "@/components/god-mode/GodModeView";
 import { FlightTapes } from "@/components/instruments/flight-tapes";
+import { radialRateMps } from "@/components/instruments/radial-rate";
 import { Navball } from "@/components/instruments/navball";
 import { G0_MPS2, VACUUM_ISP_S } from "@/physics/constants";
 import { ATTITUDE_KD, ATTITUDE_KP, GIMBAL_LIMIT_RAD } from "@/physics/attitude-controller";
@@ -765,7 +766,7 @@ export function AresInstrument() {
                   <div>
                     <dt className="text-xs tracking-widest text-muted uppercase">{frame.sequencePhase ? "Radial" : "Vertical"}</dt>
                     <dd className="mt-1 font-mono text-xl tabular-nums text-fg">
-                      {formatFixed(frame.sequencePhase ? (frame.radialMps ?? 0) : frame.verticalMps, 1)}
+                      {formatFixed(radialRateMps(frame), 1)}
                     </dd>
                     <dd className="text-sm text-muted">{frame.sequencePhase ? "m/s · up" : "m/s · +Y"}</dd>
                   </div>
@@ -1237,7 +1238,7 @@ export function AresInstrument() {
             <div>
               <div className="text-xs tracking-widest text-muted uppercase">{frame.sequencePhase ? "Radial" : "Vertical"}</div>
               <div className="mt-1 font-mono text-2xl tabular-nums text-fg">
-                {formatFixed(frame.sequencePhase ? (frame.radialMps ?? 0) : frame.verticalMps, 2)}
+                {formatFixed(radialRateMps(frame), 2)}
               </div>
               <div className="text-sm text-muted">{frame.sequencePhase ? "m/s · up" : "m/s · +Y"}</div>
             </div>

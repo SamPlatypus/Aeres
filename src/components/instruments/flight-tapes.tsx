@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { clsx } from "clsx";
 import type { TelemetryFrame } from "@/physics/telemetry";
+import { radialRateMps } from "@/components/instruments/radial-rate";
 
 export interface TapeProps {
   frame: TelemetryFrame;
@@ -197,7 +198,7 @@ export function SpeedTape({ frame, className, compact = false }: TapeProps) {
 }
 
 function VerticalSpeed({ frame }: { frame: TelemetryFrame }) {
-  const rate = frame.verticalMps;
+  const rate = radialRateMps(frame);
   const half = vsiHalf(rate);
   const nominal = frame.sequencePhase !== undefined && Number.isFinite(rate) && Math.abs(rate) <= 2;
   const hot = Number.isFinite(rate) && Math.abs(rate) > 2;
@@ -234,7 +235,8 @@ export function AltitudeTape({ frame, className, compact = false }: TapeProps) {
   const scale = altitudeScale(Number.isFinite(altitude) ? altitude : 0);
   const readout = formatAltitude(altitude);
   const high = readout.unit === "km";
-  const nominal = frame.sequencePhase !== undefined && Number.isFinite(frame.verticalMps) && Math.abs(frame.verticalMps) <= 2;
+  const rate = radialRateMps(frame);
+  const nominal = frame.sequencePhase !== undefined && Number.isFinite(rate) && Math.abs(rate) <= 2;
   return (
     <section
       className={clsx(
@@ -243,7 +245,7 @@ export function AltitudeTape({ frame, className, compact = false }: TapeProps) {
           : "flex h-64 w-36 shrink-0 flex-col overflow-hidden rounded-md border border-border bg-surface-2 sm:h-80 sm:w-40",
         className,
       )}
-      aria-label={`Altitude ${readout.text} ${readout.unit}. Vertical speed ${formatVertical(frame.verticalMps)} meters per second.`}
+      aria-label={`Altitude ${readout.text} ${readout.unit}. Vertical speed ${formatVertical(rate)} meters per second.`}
     >
       <header className="flex h-8 shrink-0 items-center justify-between px-2">
         <span className="text-xs tracking-widest text-muted uppercase">Alt</span>
