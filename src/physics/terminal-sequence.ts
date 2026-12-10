@@ -1,8 +1,11 @@
 import {
+  POWERED_BELLY_RADIAL_KP,
+  POWERED_FLIP_DURATION_S,
   POWERED_HEFF_FLOOR_M,
   POWERED_HORIZONTAL_KD,
   POWERED_HORIZONTAL_KP,
   POWERED_IGNITION_MARGIN_M,
+  POWERED_LOOKAHEAD_MARGIN_M,
   POWERED_LOW_SPEED_MPS,
   POWERED_MAX_TILT_RAD,
   POWERED_PLAN_THROTTLE,
@@ -68,6 +71,12 @@ export interface TerminalSequenceConfig {
    * Omitted means the controller is armed.
    */
   flipControllerEnabled?: boolean;
+  /**
+   * NoseOn is today's axial entry. Omitted means NoseOn.
+   * BellyFlop holds broadside through the coast and, in Powered mode,
+   * replaces the stopping-distance ignition with the look-ahead.
+   */
+  entryAttitude?: "NoseOn" | "BellyFlop";
 }
 
 /** Case B. Powered flip at 3 km, 60% thrust, then the landing burn. */
@@ -249,6 +258,11 @@ export interface PoweredVehicleContext {
   maxThrustN: number;
   /** Local gravitational acceleration, m/s². Positive. Zero with gravity off. */
   gravityMps2: number;
+  /**
+   * Altitude where the belly-flop look-ahead reaches terminal speed.
+   * Null means that prediction hits the surface still fast. Read only for BellyFlop.
+   */
+  predictedStopAltitudeM?: number | null;
 }
 
 export interface PoweredLandingStats {
@@ -260,6 +274,12 @@ export interface PoweredLandingStats {
   throttleMax: number;
   gateOpenTimeS: number | null;
   landingBurnTimeS: number | null;
+  /** Speed at Powered ignition. Null until the trigger. */
+  ignitionSpeedMps: number | null;
+  /** Largest angle between body +Y and velocity during Flip. */
+  peakFlipAoARad: number;
+  /** Look-ahead runs. Zero unless BellyFlop asked for them. */
+  predictionCount: number;
 }
 
 export class TerminalSequence {
@@ -279,6 +299,9 @@ export class TerminalSequence {
   private commandedMin = Number.POSITIVE_INFINITY;
   private commandedMax = Number.NEGATIVE_INFINITY;
   ignitionAltitudeM: number | null = null;
+  ignitionSpeedMps: number | null = null;
+  peakFlipAoARad = 0;
+  predictionCount = 0;
   gateOpenTimeS: number | null = null;
   landingBurnTimeS: number | null = null;
 
@@ -384,6 +407,9 @@ export class TerminalSequence {
       throttleMax: Number.isFinite(this.commandedMax) ? this.commandedMax : 0,
       gateOpenTimeS: this.gateOpenTimeS,
       landingBurnTimeS: this.landingBurnTimeS,
+      ignitionSpeedMps: this.ignitionSpeedMps,
+      peakFlipAoARad: this.peakFlipAoARad,
+      predictionCount: this.predictionCount,
     };
   }
 
@@ -412,11 +438,22 @@ export class TerminalSequence {
     const rates = this.poweredRates(timeS, horizontalSpeed, radial);
 
     if (this.triggerAtS === null && altitudeM > 0 && massKg > 0 && maxThrustN > 0) {
-      const stopping = stoppingDistanceM(velocity, up, massKg, maxThrustN, gravityMps2);
-      if (stopping + POWERED_IGNITION_MARGIN_M >= altitudeM) {
-        this.triggerAtS = timeS;
-        this.ignitionAltitudeM = altitudeM;
-        this.ignitionAim = speed > 0 ? velocity.scale(-1 / speed) : up;
+      if (this.config.entryAttitude === "BellyFlop") {
+        const predicted = context?.predictedStopAltitudeM;
+        const limit = POWERED_TERMINAL_ALTITUDE_M + POWERED_LOOKAHEAD_MARGIN_M;
+        if (typeof predicted === "number" && predicted <= limit) {
+          this.triggerAtS = timeS;
+          this.ignitionAltitudeM = altitudeM;
+          this.ignitionSpeedMps = speed;
+          this.ignitionAim = speed > 0 ? velocity.scale(-1 / speed) : up;
+        }
+      } else {
+        const stopping = stoppingDistanceM(velocity, up, massKg, maxThrustN, gravityMps2);
+        if (stopping + POWERED_IGNITION_MARGIN_M >= altitudeM) {
+          this.triggerAtS = timeS;
+          this.ignitionAltitudeM = altitudeM;
+          this.ignitionAim = speed > 0 ? velocity.scale(-1 / speed) : up;
+        }
       }
     }
 
@@ -447,11 +484,14 @@ export class TerminalSequence {
       // interface turns the hitting hyperbola into a flyby, so the throttle stays
       // shut and the impact is the real entry. An armed flip that misses the
       // duration cap also drops to zero rather than burning the tanks dry.
-      const flipLimit = this.triggerAtS + this.config.flipDurationS;
+      // Belly-flop starts near 90° off retrograde, so it may use the longer cap.
+      const flipSpanS = this.config.entryAttitude === "BellyFlop" ? POWERED_FLIP_DURATION_S : this.config.flipDurationS;
+      const flipLimit = this.triggerAtS + flipSpanS;
       const flipThrottle = armed && timeS <= flipLimit ? this.config.flipThrottle : 0;
       const delta = armed ? gimbalCommandRad(attitude, omegaZ, flipTarget) : 0;
       const direction = attitude.rotate(bodyThrustDirection(delta));
       this.noteThrottle(flipThrottle);
+      this.noteFlipAoA(attitude, velocity);
       this.rememberPowered(timeS, horizontalSpeed, radial);
       return {
         phase: "Flip",
@@ -491,7 +531,8 @@ export class TerminalSequence {
       } else {
         aim = up;
       }
-      const upward = gravityMps2 + POWERED_RADIAL_KP * (targetRadial - radial) - POWERED_RADIAL_KD * rates.radialDot;
+      const radialKp = this.config.entryAttitude === "BellyFlop" ? POWERED_BELLY_RADIAL_KP : POWERED_RADIAL_KP;
+      const upward = gravityMps2 + radialKp * (targetRadial - radial) - POWERED_RADIAL_KD * rates.radialDot;
       throttle = clampThrottle(maxThrustN > 0 ? (massKg * upward) / maxThrustN : 0);
     }
 
@@ -566,6 +607,15 @@ export class TerminalSequence {
     if (error > this.aimErrorPeakRad) this.aimErrorPeakRad = error;
     this.aimErrorSumSq += error * error;
     this.aimErrorCount += 1;
+  }
+
+  private noteFlipAoA(attitude: QuaternionD, velocity: Vector3d) {
+    const speed = velocity.magnitude;
+    if (!(speed > 0)) return;
+    const nose = attitude.rotate(Vector3d.up);
+    const cosine = Math.max(-1, Math.min(1, nose.dot(velocity) / speed));
+    const aoa = Math.acos(cosine);
+    if (aoa > this.peakFlipAoARad) this.peakFlipAoARad = aoa;
   }
 }
 

@@ -1,6 +1,7 @@
-import { BURN_DURATION_S, DRY_MASS_KG, LOG_INTERVAL_S, MARS_ENTRY_END_S, MARS_SURFACE_BURN_S, STEP_HZ, TERMINAL_MAX_TIME_S } from "./constants.ts";
+import { BURN_DURATION_S, DRY_MASS_KG, LOG_INTERVAL_S, MARS_ENTRY_END_S, MARS_SURFACE_BURN_S, POWERED_PREDICT_INTERVAL_S, STEP_HZ, TERMINAL_MAX_TIME_S } from "./constants.ts";
 import { commandThrottle, specificMechanicalEnergyM2S2, type CutoffCommand } from "./cutoff.ts";
 import { evaluateForces, stepRk4, advanceAttitude, type ForceEvaluation } from "./integrator-rk4.ts";
+import { bellyFlopDragAreaM2, bellyFlopHold, predictBellyStop } from "./belly-flop.ts";
 import { keplerElements, propagateKepler, type KeplerElements } from "./kepler.ts";
 import { altitudeM, createEarthEnvironment, createMarsEnvironment, gravityMagnitudeMps2, type PlanetaryEnvironment } from "./planetary-environment.ts";
 import { effectiveGimbalRad, verticalTargetRad } from "./attitude-controller.ts";
@@ -90,6 +91,7 @@ function sampleState(
   timeSinceCutoffS = 0,
   body = env.name,
   speedOfSoundMps = env.speedOfSoundMps,
+  dragAreaM2?: number,
 ): TelemetryFrame {
   const delta = effectiveGimbalRad(state);
   const steered = delta !== 0 && throttle > 0 ? state.attitude.rotate(bodyThrustDirection(delta)) : thrustDirection;
@@ -101,6 +103,7 @@ function sampleState(
     propulsion,
     throttle,
     steered,
+    dragAreaM2,
   );
   const mu = env.gravityEnabled ? env.muM3S2 : 0;
   const pitchDeg =
@@ -1108,14 +1111,20 @@ export function runMarsTerminalLanding(
     : config.guidanceMode === "Powered"
       ? " | guide=Powered"
       : "";
+  const belly = config.entryAttitude === "BellyFlop";
+  const bellySuffix = belly ? " | entry=BellyFlop" : "";
   logLines.push(
-    `ARES CORE mars terminal | mode=${mode} | body=Mars | trigger=${triggerLabel} | flip=${config.flipDurationS} s | flip_throttle=${config.flipThrottle} | landing_throttle=${config.landingThrottle} | dt=0.02 s${hfSuffix}${guideSuffix}`,
+    `ARES CORE mars terminal | mode=${mode} | body=Mars | trigger=${triggerLabel} | flip=${config.flipDurationS} s | flip_throttle=${config.flipThrottle} | landing_throttle=${config.landingThrottle} | dt=0.02 s${hfSuffix}${guideSuffix}${bellySuffix}`,
   );
 
   let loggedPhase: string | null = null;
   let peak = state.velocity.magnitude;
   let impact: ImpactAssessment | null = null;
   let endTimeS = 0;
+  let bellyPitchRad = 0;
+  let predictedStop: number | null = null;
+  const predictEvery = Math.round(POWERED_PREDICT_INTERVAL_S * STEP_HZ);
+  const dragOf = (vehicle: VehicleState) => (belly ? bellyFlopDragAreaM2(vehicle.attitude, vehicle.velocity) : undefined);
 
   const pushFrame = (frame: TelemetryFrame, sample: boolean) => {
     frames.push(frame);
@@ -1129,6 +1138,38 @@ export function runMarsTerminalLanding(
     const height = altitudeM(env, state.position);
     const speed = state.velocity.magnitude;
     if (speed > peak) peak = speed;
+    if (belly && sequence.triggerTimeS === null) {
+      const hold = bellyFlopHold(state.position, state.velocity);
+      let omegaZ = 0;
+      if (n > 0) {
+        let deltaPitch = hold.pitchRad - bellyPitchRad;
+        const turn = Math.PI;
+        while (deltaPitch > turn) deltaPitch -= 2 * turn;
+        while (deltaPitch < -turn) deltaPitch += 2 * turn;
+        omegaZ = deltaPitch / dt;
+      }
+      bellyPitchRad = hold.pitchRad;
+      state = {
+        ...state,
+        attitude: hold.attitude,
+        angularVelocityBody: new Vector3d(0, 0, omegaZ),
+        gimbalRad: 0,
+      };
+      if (config.guidanceMode === "Powered" && predictEvery > 0 && n % predictEvery === 0) {
+        const prediction = predictBellyStop(
+          env,
+          state.position,
+          state.velocity,
+          state.propellantMassKg,
+          state.totalMassKg,
+          propulsion.maxVacuumThrustN,
+          config.flipThrottle,
+        );
+        predictedStop = prediction.stopAltitudeM;
+        sequence.predictionCount += 1;
+      }
+    }
+    const context = poweredContext(state, env, propulsion);
     const command = sequence.command(
       timeS,
       state.position,
@@ -1137,21 +1178,23 @@ export function runMarsTerminalLanding(
       height,
       state.attitude,
       state.angularVelocityBody.z,
-      poweredContext(state, env, propulsion),
+      belly ? { ...context, predictedStopAltitudeM: predictedStop } : context,
     );
     const flipping = command.bodyThrust === true && config.flipControllerEnabled !== false;
     const poweredAim = config.guidanceMode === "Powered" && flipping && command.aimTargetRad !== undefined;
+    const flipHold = belly ? flipping || command.phase === "Coast" : flipping;
     state = {
       ...state,
       controllerEnabled: flipping,
       pitchTargetRad: poweredAim ? command.aimTargetRad ?? 0 : flipping ? verticalTargetRad(state.position) : 0,
-      flipHold: flipping,
+      flipHold,
     };
     const phaseChanged = command.phase !== loggedPhase;
     const onLog = n % logEvery === 0;
     const onFrame = n % TERMINAL_FRAME_STRIDE === 0;
+    const dragArea = dragOf(state);
     if (onFrame || onLog || phaseChanged) {
-      pushFrame(decorateTerminal(state, timeS, env, propulsion, command, null, peak), onLog || phaseChanged);
+      pushFrame(decorateTerminal(state, timeS, env, propulsion, command, null, peak, dragArea), onLog || phaseChanged);
       loggedPhase = command.phase;
     }
 
@@ -1159,7 +1202,7 @@ export function runMarsTerminalLanding(
       impact = assessImpact(state, Math.max(peak, state.velocity.magnitude));
       if (command.phase === "Flip") impact = { ...impact, flag: "RUD" };
       const landed = { ...state, position: state.position.magnitude > 0 ? state.position.normalized.scale(env.equatorialRadiusM) : new Vector3d(0, env.equatorialRadiusM, 0) };
-      pushFrame(decorateTerminal(landed, timeS, env, propulsion, impactCommand(config, landed, command), impact, impact.peakSpeedMps), true);
+      pushFrame(decorateTerminal(landed, timeS, env, propulsion, impactCommand(config, landed, command), impact, impact.peakSpeedMps, dragOf(landed)), true);
       endTimeS = timeS;
       state = landed;
       break;
@@ -1171,7 +1214,7 @@ export function runMarsTerminalLanding(
     }
 
     const before = cloneState(state);
-    state = stepRk4(state, dt, substeps, env, propulsion, command.throttle, command.direction);
+    state = stepRk4(state, dt, substeps, env, propulsion, command.throttle, command.direction, dragArea);
     const nextHeight = altitudeM(env, state.position);
     if (nextHeight <= 0 && height > 0) {
       const hit = surfaceState(before, state, env.equatorialRadiusM);
@@ -1192,7 +1235,7 @@ export function runMarsTerminalLanding(
         poweredContext(state, env, propulsion),
       );
       pushFrame(
-        decorateTerminal(state, endTimeS, env, propulsion, impactCommand(config, state, hitCommand), impact, peak),
+        decorateTerminal(state, endTimeS, env, propulsion, impactCommand(config, state, hitCommand), impact, peak, dragOf(state)),
         true,
       );
       break;
@@ -1262,6 +1305,7 @@ function decorateTerminal(
   command: TerminalCommand,
   impact: ImpactAssessment | null,
   peakSpeedMps: number,
+  dragAreaM2?: number,
 ): TelemetryFrame {
   const frame = sampleState(
     state,
@@ -1272,6 +1316,9 @@ function decorateTerminal(
     inertialPitchFromYDeg(command.direction),
     command.direction,
     0,
+    env.name,
+    env.speedOfSoundMps,
+    dragAreaM2,
   );
   const radial = state.position.magnitude > 0 ? state.velocity.dot(state.position.normalized) : 0;
   return {

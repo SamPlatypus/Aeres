@@ -53,6 +53,7 @@ export function evaluateForces(
   propulsion: PropulsionModel,
   throttle: number,
   thrustDirection?: Vector3d,
+  dragAreaM2?: number,
 ): ForceEvaluation {
   const massKg = massFromPropellant(propellantKg);
   const height = altitudeM(env, position);
@@ -63,8 +64,13 @@ export function evaluateForces(
 
   let dragN = 0;
   let dragAccel = Vector3d.zero;
-  if (speed > 0 && density > 0 && propulsion.dragCd > 0 && propulsion.dragAreaM2 > 0) {
-    dragN = dynamicPressurePa * propulsion.dragCd * propulsion.dragAreaM2;
+  if (dragAreaM2 === undefined) {
+    if (speed > 0 && density > 0 && propulsion.dragCd > 0 && propulsion.dragAreaM2 > 0) {
+      dragN = dynamicPressurePa * propulsion.dragCd * propulsion.dragAreaM2;
+      dragAccel = velocity.scale(-dragN / (speed * massKg));
+    }
+  } else if (speed > 0 && density > 0 && dragAreaM2 > 0) {
+    dragN = dynamicPressurePa * dragAreaM2;
     dragAccel = velocity.scale(-dragN / (speed * massKg));
   }
 
@@ -96,6 +102,7 @@ function derivative(
   propulsion: PropulsionModel,
   throttle: number,
   thrustDirection?: Vector3d,
+  dragAreaM2?: number,
 ): Derivative {
   const force = evaluateForces(
     state.position,
@@ -105,6 +112,7 @@ function derivative(
     propulsion,
     throttle,
     thrustDirection,
+    dragAreaM2,
   );
   return {
     dr: state.velocity,
@@ -157,15 +165,16 @@ function rk4(
   propulsion: PropulsionModel,
   throttle: number,
   thrustDirection?: Vector3d,
+  dragAreaM2?: number,
 ): VehicleState {
   const gimbal = effectiveGimbalRad(state);
   if (gimbal !== 0 && throttle > 0) {
     thrustDirection = state.attitude.rotate(bodyThrustDirection(gimbal));
   }
-  const k1 = derivative(state, env, propulsion, throttle, thrustDirection);
-  const k2 = derivative(advance(state, k1, dt * 0.5), env, propulsion, throttle, thrustDirection);
-  const k3 = derivative(advance(state, k2, dt * 0.5), env, propulsion, throttle, thrustDirection);
-  const k4 = derivative(advance(state, k3, dt), env, propulsion, throttle, thrustDirection);
+  const k1 = derivative(state, env, propulsion, throttle, thrustDirection, dragAreaM2);
+  const k2 = derivative(advance(state, k1, dt * 0.5), env, propulsion, throttle, thrustDirection, dragAreaM2);
+  const k3 = derivative(advance(state, k2, dt * 0.5), env, propulsion, throttle, thrustDirection, dragAreaM2);
+  const k4 = derivative(advance(state, k3, dt), env, propulsion, throttle, thrustDirection, dragAreaM2);
   const combined = scaleDeriv(sumDeriv(k1, sumDeriv(scaleDeriv(k2, 2), sumDeriv(scaleDeriv(k3, 2), k4))), 1 / 6);
   const next = advance(state, combined, dt);
   if (next.propellantMassKg < 0) {
@@ -211,6 +220,7 @@ function stepOne(
   propulsion: PropulsionModel,
   throttle: number,
   thrustDirection?: Vector3d,
+  dragAreaM2?: number,
 ): VehicleState {
   if (!(dt > 0)) return state;
 
@@ -218,22 +228,22 @@ function stepOne(
     const coast = cloneState(state);
     coast.propellantMassKg = Math.max(0, coast.propellantMassKg);
     coast.totalMassKg = massFromPropellant(coast.propellantMassKg);
-    return rk4(coast, dt, env, propulsion, 0, thrustDirection);
+    return rk4(coast, dt, env, propulsion, 0, thrustDirection, dragAreaM2);
   }
 
   const mdot = massFlowKgS(propulsion, throttle, state.propellantMassKg);
   if (mdot > 0 && state.propellantMassKg < mdot * dt) {
     const dtBurn = state.propellantMassKg / mdot;
     let burned = state;
-    if (dtBurn > 0) burned = rk4(state, dtBurn, env, propulsion, throttle, thrustDirection);
+    if (dtBurn > 0) burned = rk4(state, dtBurn, env, propulsion, throttle, thrustDirection, dragAreaM2);
     burned.propellantMassKg = 0;
     burned.totalMassKg = DRY_MASS_KG;
     const dtCoast = dt - dtBurn;
-    if (dtCoast > 1e-12) return rk4(burned, dtCoast, env, propulsion, 0, thrustDirection);
+    if (dtCoast > 1e-12) return rk4(burned, dtCoast, env, propulsion, 0, thrustDirection, dragAreaM2);
     return burned;
   }
 
-  return rk4(state, dt, env, propulsion, throttle, thrustDirection);
+  return rk4(state, dt, env, propulsion, throttle, thrustDirection, dragAreaM2);
 }
 
 /**
@@ -255,6 +265,7 @@ export function stepRk4(
   propulsion: PropulsionModel,
   throttle: number,
   thrustDirection?: Vector3d,
+  dragAreaM2?: number,
 ): VehicleState {
   if (!Number.isInteger(substeps) || substeps < 1) {
     throw new Error("substeps must be a positive integer");
@@ -262,7 +273,7 @@ export function stepRk4(
   const h = dt / substeps;
   let next = state;
   for (let i = 0; i < substeps; i++) {
-    next = stepOne(next, h, env, propulsion, isFiring(throttle, next.propellantMassKg) ? throttle : 0, thrustDirection);
+    next = stepOne(next, h, env, propulsion, isFiring(throttle, next.propellantMassKg) ? throttle : 0, thrustDirection, dragAreaM2);
   }
   return next;
 }

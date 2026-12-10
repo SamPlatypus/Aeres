@@ -89,3 +89,45 @@ export const POWERED_RADIAL_KP = 0.35;
 /** Seconds. Extra upward acceleration opposing a rising descent rate. */
 export const POWERED_RADIAL_KD = 0.8;
 
+/**
+ * Belly-flop entry. Used only when entryAttitude is "BellyFlop".
+ * Nose-on CdA is the existing 0.5 × 60 m². Broadside is 1.2 × 50 m × 4.5 m.
+ */
+export const BELLYFLOP_NOSE_CDA_M2 = 0.5 * 60;
+export const BELLYFLOP_BROADSIDE_CDA_M2 = 1.2 * 50 * 4.5;
+/**
+ * Ignite when the look-ahead burn reaches terminal speed at or below
+ * the terminal height plus this margin. 300 m leaves the flip and the
+ * throttle ramp room under a 100 m handover.
+ */
+export const POWERED_LOOKAHEAD_MARGIN_M = 300;
+/** How often the side prediction is started. */
+export const POWERED_PREDICT_INTERVAL_S = 0.5;
+/** Predictor step. Not coarser than 0.1 s. */
+export const POWERED_PREDICT_STEP_S = 0.1;
+/** Predictor gives up after this much internal time and reports no stop. */
+export const POWERED_PREDICT_HORIZON_S = 900;
+/**
+ * PD flip from broadside is slower than a rigid bang-coast. The saturated
+ * time is scaled by this so the prediction coasts about as long as the real flip.
+ */
+export const POWERED_FLIP_TIME_SCALE = 2;
+/**
+ * Broadside is about 90°. The 8 s terminal cap is tight once the vehicle is heavy,
+ * so the belly-flop flip may use this longer window. The 8 s constant is unchanged.
+ */
+export const POWERED_FLIP_DURATION_S = 16;
+/**
+ * Radial gain used only on a belly-flop landing. The shared 0.35 gain lags
+ * the moving terminal target by several m/s after the 25 m/s handover, so the
+ * broadside entry never reaches the −1.2 m/s aim. 2 /s tracks it inside the
+ * ±2 m/s gate without changing the Powered law used by every other entry.
+ */
+export const POWERED_BELLY_RADIAL_KP = 2;
+/**
+ * Belly-flop entry load. Smallest sweep point from 50 t to 200 t that touches
+ * down inside the gate with at least 10% of the load still aboard.
+ */
+export const POWERED_LANDING_ENTRY_PROPELLANT_KG = 150_000;
+
+

@@ -6,7 +6,7 @@ import { GodModeView } from "@/components/god-mode/GodModeView";
 import { FlightTapes } from "@/components/instruments/flight-tapes";
 import { radialRateMps } from "@/components/instruments/radial-rate";
 import { Navball } from "@/components/instruments/navball";
-import { G0_MPS2, VACUUM_ISP_S } from "@/physics/constants";
+import { G0_MPS2, POWERED_LANDING_ENTRY_PROPELLANT_KG, VACUUM_ISP_S } from "@/physics/constants";
 import { ATTITUDE_KD, ATTITUDE_KP, GIMBAL_LIMIT_RAD } from "@/physics/attitude-controller";
 import { COP_AXIAL_OFFSET_M } from "@/physics/aero-moment";
 import { CYLINDER_HEIGHT_M, CYLINDER_RADIUS_M, THRUST_AXIAL_OFFSET_M } from "@/physics/cylinder-inertia";
@@ -125,6 +125,13 @@ function flightCallout(frame: TelemetryFrame, proportional: boolean, fixedFracti
   if (frame.sequencePhase) {
     if (frame.impactFlag === "nominal") return "Touchdown · nominal";
     if (frame.impactFlag === "RUD") return "Touchdown · RUD";
+    if (frame.guidanceMode === "Powered") {
+      const pct = Math.round((frame.commandedThrottle ?? 0) * 100);
+      if (frame.sequencePhase === "Flip") return `Powered flip · ${pct}%`;
+      if (frame.sequencePhase === "LandingBurn") return `Powered · ${pct}%`;
+      if (frame.sequencePhase === "Complete") return "Sequence complete";
+      return `Powered · ${pct}%`;
+    }
     if (frame.sequencePhase === "LandingBurn") {
       if (proportional) return `Prop · hf ${formatFixed(frame.horizontalFraction ?? 0, 2)}`;
       if (fixedFraction > 0) return `Aim · ${formatFixed(frame.thrustPitchFromVerticalDeg ?? 0, 1)}° off up`;
@@ -164,6 +171,10 @@ function propulsionAnnunciator(frame: TelemetryFrame): string {
 
 function guidanceAnnunciator(frame: TelemetryFrame, controller: boolean, proportional: boolean, gimbalDeg: number): string {
   if (!controller) return gimbalDeg > 0 ? "MANUAL" : "GIMBAL LOCKED";
+  if (frame.guidanceMode === "Powered") {
+    const pct = Math.round((frame.commandedThrottle ?? 0) * 100);
+    return `POWERED ${pct}%`;
+  }
   if (proportional && (frame.sequencePhase === "LandingBurn" || frame.impactFlag === "nominal" || frame.impactFlag === "RUD")) {
     return "PROPORTIONAL GNC";
   }
@@ -236,7 +247,8 @@ interface MissionSnapshot {
   coast: "numerical" | "kepler";
   terminal: "off" | "default" | "early";
   horizontal: 0 | 0.3 | 0.6;
-  guidance: "fixed" | "proportional";
+  guidance: "fixed" | "proportional" | "powered";
+  entryAttitude: "nose" | "belly";
   entrySpeed: number;
   entryPropellant: number;
   entryGamma: number;
@@ -265,6 +277,7 @@ const BASE_MISSION: MissionSnapshot = {
   terminal: "off",
   horizontal: 0,
   guidance: "fixed",
+  entryAttitude: "nose",
   entrySpeed: 6000,
   entryPropellant: 50_000,
   entryGamma: -12,
@@ -296,7 +309,9 @@ const MISSION_PRESETS: MissionPreset[] = [
       body: "mars",
       origin: "entry",
       terminal: "default",
-      guidance: "proportional",
+      guidance: "powered",
+      entryAttitude: "belly",
+      entryPropellant: POWERED_LANDING_ENTRY_PROPELLANT_KG,
     },
   },
   {
@@ -328,6 +343,7 @@ function sameMission(left: MissionSnapshot, right: MissionSnapshot): boolean {
     left.terminal === right.terminal &&
     left.horizontal === right.horizontal &&
     left.guidance === right.guidance &&
+    left.entryAttitude === right.entryAttitude &&
     left.entrySpeed === right.entrySpeed &&
     left.entryPropellant === right.entryPropellant &&
     left.entryGamma === right.entryGamma &&
@@ -413,7 +429,8 @@ export function AresInstrument() {
   const [coast, setCoast] = useState<"numerical" | "kepler">("numerical");
   const [terminal, setTerminal] = useState<"off" | "default" | "early">("off");
   const [horizontal, setHorizontal] = useState<0 | 0.3 | 0.6>(0);
-  const [guidance, setGuidance] = useState<"fixed" | "proportional">("fixed");
+  const [guidance, setGuidance] = useState<"fixed" | "proportional" | "powered">("fixed");
+  const [entryAttitude, setEntryAttitude] = useState<"nose" | "belly">("nose");
   const [entrySpeed, setEntrySpeed] = useState(6000);
   const [entryPropellant, setEntryPropellant] = useState(50_000);
   const [entryGamma, setEntryGamma] = useState(-12);
@@ -459,6 +476,16 @@ export function AresInstrument() {
             ...(terminal === "early" ? EARLY_TERMINAL_SEQUENCE : DEFAULT_TERMINAL_SEQUENCE),
             flipControllerEnabled: controller,
           };
+          if (guidance === "powered") {
+            const config = {
+              ...profile,
+              guidanceMode: "Powered" as const,
+              ...(entryAttitude === "belly" ? { entryAttitude: "BellyFlop" as const } : {}),
+            };
+            return tuned
+              ? runMarsTerminalLanding(vacuum, substeps, config, entryState, omega, gimbalRad)
+              : runMarsTerminalLanding(vacuum, substeps, config, MARS_ENTRY_INTERFACE, omega, gimbalRad);
+          }
           if (guidance === "proportional") {
             const config = { ...profile, guidanceMode: "Proportional" as const };
             return tuned
@@ -500,7 +527,7 @@ export function AresInstrument() {
     if (program === "pitch") return runPitchedBurn(vacuum, substeps, DEFAULT_PITCH_PROGRAM, omega, gimbalRad, controller);
     if (vacuum && !controller && bodyRate === 0 && gimbalRad === 0) return vacuumSeal;
     return runVerticalBurn(vacuum, substeps, omega, controller ? 0 : gimbalRad, controller);
-  }, [body, bodyRate, coast, controller, engine, entryGamma, entryPropellant, entrySpeed, gimbalRad, guidance, horizontal, mode, omega, origin, pitchAttitude, program, substeps, terminal, vacuumSeal, weathercock]);
+  }, [body, bodyRate, coast, controller, engine, entryAttitude, entryGamma, entryPropellant, entrySpeed, gimbalRad, guidance, horizontal, mode, omega, origin, pitchAttitude, program, substeps, terminal, vacuumSeal, weathercock]);
 
   const frameIndex = index === "end" ? report.frames.length - 1 : Math.min(index, report.frames.length - 1);
   const frame = report.frames[frameIndex] ?? report.frames[report.frames.length - 1];
@@ -541,6 +568,7 @@ export function AresInstrument() {
     setTerminal(next.terminal);
     setHorizontal(next.horizontal);
     setGuidance(next.guidance);
+    setEntryAttitude(next.entryAttitude);
     setEntrySpeed(next.entrySpeed);
     setEntryPropellant(next.entryPropellant);
     setEntryGamma(next.entryGamma);
@@ -607,8 +635,9 @@ export function AresInstrument() {
   const entryState = marsEntryOrDefault(entrySpeed, entryPropellant, entryGamma);
   const entryTuned = terminalLive && entryState !== MARS_ENTRY_INTERFACE;
   const proportional = terminalArmed && guidance === "proportional";
-  const fixedFraction = terminalArmed && !proportional ? (report.terminal?.config.horizontalFraction ?? 0) : 0;
-  const horizLive = terminalArmed && guidance !== "proportional";
+  const powered = terminalArmed && guidance === "powered";
+  const fixedFraction = terminalArmed && guidance === "fixed" ? (report.terminal?.config.horizontalFraction ?? 0) : 0;
+  const horizLive = terminalArmed && guidance === "fixed";
   const showDeck = view === "pilot" || view === "split";
   const showData = view === "telemetry" || view === "split";
   const overridesShown = view === "telemetry" || overridesOpen;
@@ -622,6 +651,7 @@ export function AresInstrument() {
     terminal,
     horizontal,
     guidance,
+    entryAttitude,
     entrySpeed,
     entryPropellant,
     entryGamma,
@@ -664,6 +694,8 @@ export function AresInstrument() {
                 ? "Gimbal moment"
                 : bodyRate > 0 && !controller
                 ? "Torque-free Euler"
+                : powered
+                ? "Mars GNC · Powered"
                 : proportional || entryTuned
                 ? "Mars GNC · Pass 8"
                 : terminalArmed
@@ -780,13 +812,19 @@ export function AresInstrument() {
         {weathercock ? null : body === "mars"
           ? origin === "entry"
             ? terminal === "default"
-              ? proportional
+              ? powered
+                ? entryAttitude === "belly"
+                  ? "Belly-flop entry. The coast holds the body broadside, then a look-ahead lights the engine and the pitch loop flips onto the retrograde. Landing thrust follows the body. Touchdown is nominal inside 2 m/s radial and 0.5 m/s horizontal."
+                  : "Powered landing from a nose-on entry. Ignition is the stopping-distance rule, then the pitch loop flips onto the retrograde and the landing burn follows the body."
+                : proportional
                 ? "Proportional landing law after the 3 km gate. The share is clamp(horizontal speed / 500 m/s, 0, 0.75) and is held for each 0.02 s step. Throttle stays 60%."
                 : fixedFraction > 0
                 ? "Terminal sequence armed. Coast to 3 km, then a powered flip at 60% thrust. The pitch loop holds the nose within 5° of local vertical before the landing burn aims between local up and the anti-horizontal direction."
                 : "Terminal sequence armed. Coast to 3 km. The flip holds 60% thrust along body +Y and the pitch loop drives that axis onto local vertical. The landing burn starts only inside 5°. Radial speed within 2 m/s and horizontal speed within 0.5 m/s is nominal. An impact before that gate is a RUD."
               : terminal === "early"
-                ? proportional
+                ? powered
+                  ? "Powered guidance with the early sequence profile. The flip and landing laws are the closed-loop burn, not the 5 km altitude gate."
+                  : proportional
                   ? "Proportional landing law after the 5 km gate, then full thrust. The share is clamp(horizontal speed / 500 m/s, 0, 0.75). The flip is the same powered pitch loop."
                   : fixedFraction > 0
                   ? "Earlier gate at 5 km, powered flip, then full thrust with the scheduled horizontal share. The touchdown gate is unchanged."
@@ -942,17 +980,33 @@ export function AresInstrument() {
             </ModeButton>
           </div>
         </div>
-        <div className="sm:w-48">
+        <div className="sm:w-72">
           <div className="mb-2 text-xs tracking-widest text-muted uppercase">Guidance</div>
-          <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border" role="radiogroup" aria-label="Landing guidance">
+          <div className="grid grid-cols-3 gap-px overflow-hidden rounded-md border border-border bg-border" role="radiogroup" aria-label="Landing guidance">
             <ModeButton active={!terminalArmed || guidance === "fixed"} disabled={!terminalArmed} onClick={() => setGuidance("fixed")}>
               Fixed
             </ModeButton>
             <ModeButton active={terminalArmed && guidance === "proportional"} disabled={!terminalArmed} onClick={() => setGuidance("proportional")}>
               Prop
             </ModeButton>
+            <ModeButton active={terminalArmed && guidance === "powered"} disabled={!terminalArmed} onClick={() => setGuidance("powered")}>
+              Powered
+            </ModeButton>
           </div>
         </div>
+        {powered ? (
+          <div className="sm:w-56">
+            <div className="mb-2 text-xs tracking-widest text-muted uppercase">Entry attitude</div>
+            <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border" role="radiogroup" aria-label="Entry attitude">
+              <ModeButton active={entryAttitude === "nose"} onClick={() => setEntryAttitude("nose")}>
+                Nose-on
+              </ModeButton>
+              <ModeButton active={entryAttitude === "belly"} onClick={() => setEntryAttitude("belly")}>
+                Belly-flop
+              </ModeButton>
+            </div>
+          </div>
+        ) : null}
         <div className="sm:w-64">
           <div className="mb-2 text-xs tracking-widest text-muted uppercase">Entry</div>
           <div className="grid grid-cols-2 gap-px overflow-hidden rounded-md border border-border bg-border" role="radiogroup" aria-label="Entry interface preset">
@@ -1255,7 +1309,11 @@ export function AresInstrument() {
         <div className="rounded-md border border-border bg-surface p-4">
           <div className="text-xs tracking-widest text-muted uppercase">
             {terminalArmed
-              ? proportional
+              ? powered
+                ? entryAttitude === "belly"
+                  ? "Mars terminal · belly-flop · powered"
+                  : "Mars terminal · nose-on · powered"
+                : proportional
                 ? terminal === "early"
                   ? "Mars terminal · 5 km · proportional"
                   : "Mars terminal · 3 km · proportional"
@@ -1309,7 +1367,7 @@ export function AresInstrument() {
           <p className="mt-4 text-sm text-pretty text-muted">
             {terminalArmed
               ? report.terminal?.impact
-                ? `Impact ${report.terminal.impact.flag}. Radial ${formatFixed(report.terminal.impact.verticalMps, 1)} m/s, horizontal ${formatFixed(report.terminal.impact.horizontalMps, 1)} m/s, kinetic energy ${report.terminal.impact.kineticEnergyJ.toExponential(3)} J. The impact altitude is clamped at 0.${proportional ? " The landing fraction follows horizontal speed." : fixedFraction > 0 ? ` Landing fraction ${formatFixed(fixedFraction, 1)} opposes horizontal velocity.` : ""}`
+                ? `Impact ${report.terminal.impact.flag}. Radial ${formatFixed(report.terminal.impact.verticalMps, 1)} m/s, horizontal ${formatFixed(report.terminal.impact.horizontalMps, 1)} m/s, kinetic energy ${report.terminal.impact.kineticEnergyJ.toExponential(3)} J. The impact altitude is clamped at 0.${powered ? (entryAttitude === "belly" ? " Powered guidance commands the throttle. Belly-flop holds broadside until ignition." : " Powered guidance commands the throttle from the stopping-distance ignition.") : proportional ? " The landing fraction follows horizontal speed." : fixedFraction > 0 ? ` Landing fraction ${formatFixed(fixedFraction, 1)} opposes horizontal velocity.` : ""}`
                 : "The sequence reached the time limit without meeting the spherical surface."
               : body === "mars"
               ? origin === "entry"
@@ -1469,7 +1527,12 @@ export function AresInstrument() {
                   unit="J"
                 />
                 <Channel label="Peak speed" value={formatFixed(frame.peakSpeedMps ?? 0, 1)} unit="m/s" />
-                {proportional ? (
+                {frame.guidanceMode === "Powered" ? (
+                  <>
+                    <Channel label="Guidance" value="Powered" unit={entryAttitude === "belly" ? "belly-flop" : "nose-on"} />
+                    <Channel label="Throttle" value={formatFixed((frame.commandedThrottle ?? 0) * 100, 1)} unit="%" />
+                  </>
+                ) : proportional ? (
                   <>
                     <Channel label="Guidance" value="Proportional" unit="k · vh / vref" />
                     <Channel label="Horiz fraction" value={formatFixed(frame.horizontalFraction ?? 0, 3)} unit="commanded" />
@@ -1573,10 +1636,15 @@ export function AresInstrument() {
               <Const k="Sound Mars" v="240 m/s" />
               {terminalArmed ? (
                 <>
-                  <Const k="Flip" v="60% until within 5° of vertical" />
-                  <Const k="Landing thrust" v={terminal === "early" ? "100% after alignment" : "60% after alignment"} />
+                  <Const k="Flip" v={powered ? "PD onto retrograde · 60%" : "60% until within 5° of vertical"} />
+                  <Const k="Landing thrust" v={powered ? "closed loop · body axis" : terminal === "early" ? "100% after alignment" : "60% after alignment"} />
                   <Const k="Nominal" v="|vrad| ≤ 2 · vh ≤ 0.5 m/s" />
-                  {proportional ? (
+                  {powered ? (
+                    <>
+                      <Const k="Guidance" v={entryAttitude === "belly" ? "powered · belly-flop" : "powered · nose-on"} />
+                      <Const k="Throttle" v="commanded · 0–100%" />
+                    </>
+                  ) : proportional ? (
                     <>
                       <Const k="Guidance" v="proportional · k = 1" />
                       <Const k="vref / max" v="500 m/s · 0.75" />
@@ -1596,7 +1664,9 @@ export function AresInstrument() {
           Unity scripts are the same core and do not call PhysX. Leave Analytic Kepler off to reproduce the
           verified burn numbers.
           {terminalArmed
-            ? proportional
+            ? powered
+              ? " Powered guidance is Mars entry only. Belly-flop holds the coast broadside and lights from a look-ahead; nose-on keeps the stopping-distance ignition. The landing burn follows the body. Locking the gimbal leaves the flip unaligned and the impact is a RUD."
+              : proportional
               ? " The flip is a powered pitch loop on body Z, Mars entry only. Proportional mode sets the landing-burn horizontal share from current horizontal speed after the nose is within 5° of vertical. Locking the gimbal leaves the vehicle unaligned and the impact is a RUD."
               : fixedFraction > 0
               ? " The flip is a powered pitch loop on body Z, Mars entry only. After alignment the landing burn mixes local up with a share opposing horizontal velocity. Set Horiz to 0 for a vertical landing burn."
