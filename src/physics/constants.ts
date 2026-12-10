@@ -125,6 +125,13 @@ export const POWERED_FLIP_DURATION_S = 16;
  */
 export const POWERED_BELLY_RADIAL_KP = 2;
 /**
+ * rad per (m/s). Belly terminal horizontal gain. The shared 0.006 was sized for
+ * tens of m/s, so a 1 m/s residual at the 25 m/s handover only leans a fraction
+ * of a degree and touchdown horizontal stays near 0.5 m/s. 0.02 asks for about
+ * 1.1° at 1 m/s and still saturates at the 10° tilt cap.
+ */
+export const POWERED_BELLY_HORIZONTAL_KP = 0.02;
+/**
  * Belly-flop entry load. Smallest sweep point from 50 t to 200 t that touches
  * down inside the gate with at least 10% of the load still aboard.
  */

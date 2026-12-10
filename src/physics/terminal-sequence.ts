@@ -1,5 +1,6 @@
 import {
   POWERED_BELLY_RADIAL_KP,
+  POWERED_BELLY_HORIZONTAL_KP,
   POWERED_FLIP_DURATION_S,
   POWERED_HEFF_FLOOR_M,
   POWERED_HORIZONTAL_KD,
@@ -522,7 +523,9 @@ export class TerminalSequence {
     } else {
       const fraction = Math.max(0, Math.min(1, altitudeM / this.terminalAltitudeM));
       const targetRadial = POWERED_TOUCHDOWN_RADIAL_MPS + (this.terminalRadialMps - POWERED_TOUCHDOWN_RADIAL_MPS) * fraction;
-      let tilt = POWERED_HORIZONTAL_KP * horizontalSpeed + POWERED_HORIZONTAL_KD * rates.horizontalDot;
+      const belly = this.config.entryAttitude === "BellyFlop";
+      const horizontalKp = belly ? POWERED_BELLY_HORIZONTAL_KP : POWERED_HORIZONTAL_KP;
+      let tilt = horizontalKp * horizontalSpeed + POWERED_HORIZONTAL_KD * rates.horizontalDot;
       if (tilt > POWERED_MAX_TILT_RAD) tilt = POWERED_MAX_TILT_RAD;
       if (!(tilt > 0)) tilt = 0;
       if (horizontalSpeed > 1e-8) {
@@ -531,8 +534,14 @@ export class TerminalSequence {
       } else {
         aim = up;
       }
-      const radialKp = this.config.entryAttitude === "BellyFlop" ? POWERED_BELLY_RADIAL_KP : POWERED_RADIAL_KP;
-      const upward = gravityMps2 + radialKp * (targetRadial - radial) - POWERED_RADIAL_KD * rates.radialDot;
+      const radialKp = belly ? POWERED_BELLY_RADIAL_KP : POWERED_RADIAL_KP;
+      let upward = gravityMps2 + radialKp * (targetRadial - radial) - POWERED_RADIAL_KD * rates.radialDot;
+      // Throttle is along the tilted body axis. Divide by cos so the vertical
+      // piece stays the radial law. Tilt 0 is the unscaled command.
+      if (belly && tilt > 0) {
+        const cosine = Math.cos(tilt);
+        if (cosine > 0) upward /= cosine;
+      }
       throttle = clampThrottle(maxThrustN > 0 ? (massKg * upward) / maxThrustN : 0);
     }
 
