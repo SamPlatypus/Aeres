@@ -30,19 +30,61 @@ for hfile in ["index.html", "404.html"]:
     with open(p, "w", encoding="utf-8") as f:
         f.write(html)
 
+# Root-absolute paths in inline scripts (the TanStack router manifest
+# preloads "/assets/…", which ignores <base> and 404s on Pages).
+# Quoted "/assets|fonts|icons|__grok/…" only. Already-prefixed and
+# external URLs are left alone, so a second run cannot emit /Aeres/Aeres/.
+for dirpath, _dirnames, filenames in os.walk(dist_dir):
+    for filename in filenames:
+        if not filename.endswith(".html"):
+            continue
+        p = os.path.join(dirpath, filename)
+        with open(p, "r", encoding="utf-8") as f:
+            html = f.read()
+        rewritten = re.sub(
+            r'''(["'])/(?!Aeres/)(assets/|fonts/|icons/|__grok/)''',
+            r'\1/Aeres/\2',
+            html,
+        )
+        if rewritten != html:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(rewritten)
+
+# Root-absolute font and asset urls in CSS. url(/fonts/…) 404s at the
+# domain root; /Aeres/fonts/… is the file Pages actually serves.
+# Quotes optional. Idempotent via the /Aeres/ lookahead.
+for dirpath, _dirnames, filenames in os.walk(dist_dir):
+    for filename in filenames:
+        if not filename.endswith(".css"):
+            continue
+        p = os.path.join(dirpath, filename)
+        with open(p, "r", encoding="utf-8") as f:
+            css = f.read()
+        rewritten = re.sub(
+            r'''url\(\s*(['"]?)/(?!Aeres/)(assets/|fonts/|icons/)''',
+            r'url(\1/Aeres/\2',
+            css,
+        )
+        if rewritten != css:
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(rewritten)
+
 # 2. Rewrite manifest.webmanifest
 mp = os.path.join(dist_dir, "manifest.webmanifest")
 if os.path.exists(mp):
     with open(mp, "r", encoding="utf-8") as f:
-        m_data = json.load(f)
+        raw_manifest = f.read()
+    m_data = json.loads(raw_manifest)
     m_data["start_url"] = "/Aeres/"
     m_data["scope"] = "/Aeres/"
     for icon in m_data.get("icons", []):
         s = icon.get("src", "")
         if s.startswith("/") and not s.startswith("/Aeres/"):
             icon["src"] = f"/Aeres{s}"
-    with open(mp, "w", encoding="utf-8") as f:
-        json.dump(m_data, f, indent=2)
+    manifest_out = json.dumps(m_data, indent=2)
+    if manifest_out != raw_manifest:
+        with open(mp, "w", encoding="utf-8") as f:
+            f.write(manifest_out)
 
 # 3. Inject the build manifest. sw.js resolves paths from its registration scope.
 sp = os.path.join(dist_dir, "sw.js")
@@ -52,7 +94,7 @@ if not os.path.exists(sp):
 with open(sp, "r", encoding="utf-8") as f:
     sw = f.read()
 found = sw.count(PLACEHOLDER)
-if found != 1:
+if found > 1:
     print(f"BUILD placeholder found {found} times, expected 1", file=sys.stderr)
     sys.exit(1)
 
@@ -115,14 +157,19 @@ replacement = (
     + json.dumps(entry)
     + ";"
 )
-sw = sw.replace(PLACEHOLDER, replacement, 1)
-with open(sp, "w", encoding="utf-8") as f:
-    f.write(sw)
+sw_out = sw.replace(PLACEHOLDER, replacement, 1) if found == 1 else sw
+if found == 0 and replacement not in sw_out:
+    print("BUILD placeholder missing and dist/sw.js has a different manifest", file=sys.stderr)
+    sys.exit(1)
+if sw_out != sw:
+    with open(sp, "w", encoding="utf-8") as f:
+        f.write(sw_out)
 
 # 4. Rewrite JS bundles
 for js in glob.glob(os.path.join(dist_dir, "assets", "*.js")):
     with open(js, "r", encoding="utf-8") as f:
-        code_js = f.read()
+        orig_js = f.read()
+    code_js = orig_js
     code_js = re.sub(
         r'''register\([`"']/sw\.js[`"'],\s*\{\s*scope:\s*[`"']/[^`"']*[`"']\s*\}\)''',
         'register("/Aeres/sw.js", { scope: "/Aeres/" })',
@@ -139,7 +186,8 @@ for js in glob.glob(os.path.join(dist_dir, "assets", "*.js")):
     code_js = code_js.replace('return"/"+', 'return"/Aeres/"+')
     code_js = code_js.replace("return'/'+", "return'/Aeres/'+")
     code_js = re.sub(r'(?<!/Aeres)([`"\'])/assets/', r'\1/Aeres/assets/', code_js)
-    with open(js, "w", encoding="utf-8") as f:
-        f.write(code_js)
+    if code_js != orig_js:
+        with open(js, "w", encoding="utf-8") as f:
+            f.write(code_js)
 
 print(f"Successfully rewrote subpath links for /Aeres/ ({len(assets)} assets, {build_id}, entry {entry})")
